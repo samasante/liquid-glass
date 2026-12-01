@@ -8,6 +8,7 @@ import React, {
 } from "react";
 import {
   Glass,
+  type GlassAnimation,
   type GlassOptics,
   animateGlassValue,
   cubicBezier,
@@ -305,9 +306,8 @@ export const GlassSlider: React.FC<GlassSliderProps> = ({
     }
   }, [restHalfW, restHalfH, restRadius, mv]);
 
-  const holdRef = useRef(0);
-  const kickWobbleRef = useRef<() => void>(() => {});
-  useLensWobble(mv.thumbX, mv.stretch, holdRef, kickWobbleRef);
+  const hold = useMemo(() => glassValue(0), []);
+  useLensWobble(mv.thumbX, mv.stretch, hold);
 
   const expand = (anim: typeof EXPAND_ANIM) => {
     animateGlassValue(mv.halfW, 1.5 * restHalfWRef.current, anim);
@@ -339,11 +339,10 @@ export const GlassSlider: React.FC<GlassSliderProps> = ({
     forceExpandedRef.current = forceExpanded;
     if (forceExpanded) {
       expand(EXPAND_ANIM);
-      holdRef.current = 0.175;
-      kickWobbleRef.current();
+      hold.set(0.175);
     } else {
       collapse(COLLAPSE_ANIM);
-      holdRef.current = 0;
+      hold.set(0);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [forceExpanded]);
@@ -352,10 +351,12 @@ export const GlassSlider: React.FC<GlassSliderProps> = ({
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const pointerIdRef = useRef<number | null>(null);
+  const settleRef = useRef<GlassAnimation | null>(null);
 
   // Release any captured pointer on unmount so a dragging teardown doesn't leak.
   useEffect(
     () => () => {
+      settleRef.current?.stop();
       if (pointerIdRef.current !== null && rootRef.current) {
         try {
           rootRef.current.releasePointerCapture(pointerIdRef.current);
@@ -368,7 +369,7 @@ export const GlassSlider: React.FC<GlassSliderProps> = ({
     [],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!draggingRef.current) mv.thumbX.set(valueToX(currentValue));
   }, [currentValue, valueToX, mv.thumbX]);
 
@@ -407,9 +408,9 @@ export const GlassSlider: React.FC<GlassSliderProps> = ({
     if (e.pointerId !== pointerIdRef.current) return;
     pointerIdRef.current = null;
     draggingRef.current = false;
-    holdRef.current = 0;
+    hold.set(0);
     const settled = Math.max(0, Math.min(travelRef.current, mv.thumbX.get()));
-    animateGlassValue(mv.thumbX, settled, COLLAPSE_ANIM);
+    settleRef.current = animateGlassValue(mv.thumbX, settled, COLLAPSE_ANIM);
     collapse(COLLAPSE_ANIM);
   };
 
@@ -541,19 +542,17 @@ export const GlassSlider: React.FC<GlassSliderProps> = ({
               pointerIdRef.current = e.pointerId;
               e.currentTarget.setPointerCapture(e.pointerId);
               draggingRef.current = true;
+              settleRef.current?.stop();
+              const rect = e.currentTarget.getBoundingClientRect();
               inputRef.current?.focus({ preventScroll: true });
-              const rect = rootRef.current?.getBoundingClientRect();
-              const raw = rect
-                ? e.clientX - rect.left - thumbWRef.current / 2
-                : 0;
+              const raw = e.clientX - rect.left - thumbWRef.current / 2;
               const x = Math.max(0, Math.min(travelRef.current, raw));
               mv.thumbX.set(x);
               commit(xToValue(x));
               startClientXRef.current = e.clientX;
               startThumbXRef.current = x;
               expand(EXPAND_ANIM);
-              holdRef.current = 0.175;
-              kickWobbleRef.current();
+              hold.set(0.175);
             }}
             onPointerMove={(e) => {
               if (e.pointerId !== pointerIdRef.current) return;

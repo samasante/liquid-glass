@@ -138,6 +138,42 @@ export interface GlassAnimation {
   stop(): void;
 }
 
+// Run related motion updates in the same frame callback so subscribers that
+// coalesce changes in a microtask see the final geometry for that frame.
+let pendingFrame = new Set<FrameRequestCallback>();
+let runningFrame: Set<FrameRequestCallback> | undefined;
+let frameId: number | null = null;
+
+const advanceFrame: FrameRequestCallback = (now) => {
+  frameId = null;
+  runningFrame = pendingFrame;
+  pendingFrame = new Set();
+  for (const advance of runningFrame) {
+    try {
+      advance(now);
+    } catch (error) {
+      queueMicrotask(() => {
+        throw error;
+      });
+    }
+  }
+  runningFrame = undefined;
+};
+
+export const scheduleGlassFrame = (advance: FrameRequestCallback): void => {
+  pendingFrame.add(advance);
+  if (frameId === null) frameId = requestAnimationFrame(advanceFrame);
+};
+
+export const cancelGlassFrame = (advance: FrameRequestCallback): void => {
+  pendingFrame.delete(advance);
+  runningFrame?.delete(advance);
+  if (pendingFrame.size === 0 && frameId !== null) {
+    cancelAnimationFrame(frameId);
+    frameId = null;
+  }
+};
+
 // One in-flight tween per signal: starting a new one cancels the previous, so a
 // re-target mid-flight (expand interrupted by collapse) hands off cleanly.
 const inFlight = new WeakMap<GlassMotionValue, GlassAnimation>();
@@ -164,29 +200,27 @@ export const animateGlassValue = (
   }
 
   const durationMs = duration * 1000;
-  let frame = 0;
-  let startedAt = 0;
+  const startedAt = performance.now();
 
   const advance = (now: number) => {
-    if (startedAt === 0) startedAt = now;
-    const progress = (now - startedAt) / durationMs;
+    const progress = Math.max(0, (now - startedAt) / durationMs);
     if (progress >= 1) {
-      value.set(to);
       inFlight.delete(value);
+      value.set(to);
       onComplete?.();
       return;
     }
     value.set(from + (to - from) * ease(progress));
-    frame = requestAnimationFrame(advance);
+    if (inFlight.get(value) === handle) scheduleGlassFrame(advance);
   };
-  frame = requestAnimationFrame(advance);
 
   const handle: GlassAnimation = {
     stop() {
-      cancelAnimationFrame(frame);
-      inFlight.delete(value);
+      cancelGlassFrame(advance);
+      if (inFlight.get(value) === handle) inFlight.delete(value);
     },
   };
   inFlight.set(value, handle);
+  scheduleGlassFrame(advance);
   return handle;
 };

@@ -79,7 +79,11 @@ const useSize = () => {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const measure = () => setSize({ w: el.clientWidth, h: el.clientHeight });
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
@@ -135,23 +139,46 @@ export const GlassContextMenu: React.FC<GlassContextMenuProps> = ({
     });
   };
 
-  // The wallpaper sits BEHIND the panel (it shows around the menu); the glass
-  // refracts a copy of it, offset so the bent image lines up under the panel.
-  const refractCopy = (
-    <div
-      aria-hidden
-      style={{
-        position: "absolute",
-        left: -cx,
-        top: -cy,
-        width: w,
-        height: h,
-        background: wallpaper,
-        backgroundSize: "cover",
-        backgroundPosition: "center",
-      }}
-    />
-  );
+  const glass = useMemo(() => {
+    if (!ready) return null;
+    // The wallpaper sits BEHIND the panel (it shows around the menu); the glass
+    // refracts a copy of it, offset so the bent image lines up under the panel.
+    const refractCopy = (
+      <div
+        aria-hidden
+        style={{
+          position: "absolute",
+          left: -cx,
+          top: -cy,
+          width: w,
+          height: h,
+          background: wallpaper,
+          backgroundSize: "cover",
+          backgroundPosition: "center",
+        }}
+      />
+    );
+    return (
+      <Glass
+        optics={{ ...MENU_LENS, ...lens }}
+        unstable_lens={{ cacheWallpaper: true }}
+        brightnessInFilter
+        width={menuW}
+        height={menuH}
+        radius={MENU_RADIUS}
+        refract={refractCopy}
+        behind="#b8569f"
+        style={{
+          position: "absolute",
+          left: cx,
+          top: cy,
+          width: menuW,
+          height: menuH,
+          borderRadius: MENU_RADIUS,
+        }}
+      />
+    );
+  }, [ready, lens, menuW, menuH, cx, cy, w, h, wallpaper]);
 
   return (
     <div
@@ -183,23 +210,7 @@ export const GlassContextMenu: React.FC<GlassContextMenuProps> = ({
           {/* The glass panel: a real lens refracting a position-matched copy of
               the wallpaper. Placed directly (no clip-path wrapper) so the SVG
               filter renders cleanly. */}
-          <Glass
-            optics={{ ...MENU_LENS, ...lens }}
-            brightnessInFilter
-            width={menuW}
-            height={menuH}
-            radius={MENU_RADIUS}
-            refract={refractCopy}
-            behind="#b8569f"
-            style={{
-              position: "absolute",
-              left: cx,
-              top: cy,
-              width: menuW,
-              height: menuH,
-              borderRadius: MENU_RADIUS,
-            }}
-          />
+          {glass}
           {/* Rows + the panel edge — crisp, on top of the glass. Same box as the
               <Glass> beneath it; the border traces the frosted edge. */}
           <div

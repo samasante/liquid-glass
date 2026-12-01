@@ -1,10 +1,15 @@
-import React from "react";
+import React, { lazy, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
 import { Playground } from "./views/Playground";
-import { Examples } from "./views/Examples";
-import { Docs } from "./views/Docs";
 import { useView } from "./router";
+
+const Examples = lazy(() =>
+  import("./views/Examples").then((m) => ({ default: m.Examples })),
+);
+const Docs = lazy(() =>
+  import("./views/Docs").then((m) => ({ default: m.Docs })),
+);
 
 // Client-side ?view= router (see ./router) — nav swaps the view in place, no
 // full-page reload. Default is the playground (the main page).
@@ -21,4 +26,8 @@ const App: React.FC = () => {
   }
 };
 
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <Suspense fallback={<p role="status">Loading…</p>}>
+    <App />
+  </Suspense>,
+);

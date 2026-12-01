@@ -1,4 +1,5 @@
 import React, {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -7,57 +8,36 @@ import React, {
 } from "react";
 import { Glass, glassValue, type GlassOptics } from "@samasante/liquid-glass";
 import { DARK, LIGHT } from "../theme";
+import { DOT_TILE, usePlaygroundGlass } from "./usePlaygroundGlass";
 
-/**
- * A bounded "glass viewport" that refracts a mini-scene of LIVE HTML — a row of
- * photos on top, the headline + description below. The selling point is refracting
- * real DOM, so everything here is plain painted HTML.
- *
- * IN-PLACE (no clone): `<Glass>` bends the stage's own pixels, so dispersion never
- * shifts the content. The stage is SEE-THROUGH — no background — so the page's
- * dot-grid (painted once behind) shows through but is NEVER refracted; refracting a
- * dense pattern in-place is what tanked perf + exposed the obb bend. The lens bends
- * only the smooth content (photos + headline), and the page mask fades the dots out
- * of the lens's region so they don't read as un-refracted.
- *
- * Light content + a near-still lens = fast in Safari: the orbit writes only tiny
- * eases, so WebKit re-filters a cheap frame; idle is effectively free.
- *
- * Photo tiles' rotation + rounded corners + white border are baked into the PNGs
- * (a CSS transform on refracted content is dropped by WebKit). The tiles carry NO
- * z-index: a positive z-index leaks past the source wrapper and paints them over
- * the lens. Same `<StageContent>` is both crisp children and refraction target.
- */
+export { DOT_TILE } from "./usePlaygroundGlass";
 
 const sans =
   "-apple-system, 'SF Pro Display', ui-sans-serif, system-ui, sans-serif";
 
-// Photo tiles fanned across the banner (all layout, never transform). Images are
-// a cheap texture for the in-place filter (unlike the old repeating dot-grid that
-// tanked perf), and their smooth content hides the obb bend's residual anisotropy.
+// The photo tiles include the baked-in tilt. Their dimensions keep the banner
+// aligned with the cached background used for refraction.
 const STACK = [
-  { src: "/frames/tile-1.png", h: 196, ml: 0, mb: 8 },
-  { src: "/frames/tile-2.png", h: 216, ml: -52, mb: 30 },
-  { src: "/frames/tile-3.png", h: 204, ml: -52, mb: 0 },
-  { src: "/frames/tile-4.png", h: 216, ml: -52, mb: 26 },
-  { src: "/frames/tile-5.png", h: 196, ml: -52, mb: 10 },
+  { src: "/frames/tile-1", w: 358, sourceH: 416, h: 196, ml: 0, mb: 8 },
+  { src: "/frames/tile-2", w: 346, sourceH: 408, h: 216, ml: -52, mb: 30 },
+  { src: "/frames/tile-3", w: 334, sourceH: 398, h: 204, ml: -52, mb: 0 },
+  { src: "/frames/tile-4", w: 352, sourceH: 412, h: 216, ml: -52, mb: 26 },
+  { src: "/frames/tile-5", w: 340, sourceH: 404, h: 196, ml: -52, mb: 10 },
 ];
 
 const StageContent: React.FC<{
   dark: boolean;
-  // Layout multiplier (NOT a CSS transform — WebKit drops transforms on refracted
-  // content). Shrinks photos + type together so the hero fits a phone; the crisp
-  // layer and the refraction copy take the SAME scale so the bend stays aligned.
+  contentRef?: React.RefObject<HTMLDivElement | null>;
+  // Scale layout dimensions to keep the live view and SVG fallback aligned.
   scale?: number;
-}> = ({ dark, scale = 1 }) => {
+}> = ({ dark, scale = 1, contentRef }) => {
   const text = dark ? "#fff" : "#0a0b0d";
   const sub = dark ? "rgba(255,255,255,0.72)" : "rgba(0,0,0,0.6)";
-  // FULLY SEE-THROUGH: no background, so the page (its dot-grid, painted once
-  // behind the hero) shows through — the dots are NEVER refracted (refracting a
-  // dense pattern in-place is what tanks perf + exposes the bend). The lens only
-  // bends the smooth content (photos + headline).
   return (
-    <div style={{ position: "absolute", inset: 0, overflow: "hidden" }}>
+    <div
+      ref={contentRef}
+      style={{ position: "absolute", inset: 0, overflow: "hidden" }}
+    >
       <div
         style={{
           position: "absolute",
@@ -82,11 +62,16 @@ const StageContent: React.FC<{
           {STACK.map((t) => (
             <img
               key={t.src}
-              src={t.src}
+              src={`${t.src}.webp`}
+              srcSet={`${t.src}-small.webp ${t.w / 2}w, ${t.src}.webp ${t.w}w`}
+              sizes={`${Math.ceil((t.h * scale * t.w) / t.sourceH)}px`}
+              width={t.w}
+              height={t.sourceH}
               alt=""
               draggable={false}
               style={{
                 height: t.h * scale,
+                width: "auto",
                 marginLeft: t.ml * scale,
                 marginBottom: t.mb * scale,
                 display: "block",
@@ -129,15 +114,7 @@ const StageContent: React.FC<{
   );
 };
 
-export const DOT_TILE = 23; // px — the page grid + the scene copy share this tile
-
-// The refraction SOURCE handed to the lens (`refract`). It REPLICATES the page —
-// same dot grid + page background — plus the photos/headline, so the loupe bends
-// the exact thing the flat page shows. `grid` offsets the dots by the canvas's
-// on-screen position so they LINE UP with the whole-page grid behind (no seam
-// between the bent dots in the loupe and the flat ones around it). The copy path
-// filters only the bounded lens region, so a dense dot pattern is cheap here and
-// never ovals (the in-place trap); symmetric chroma keeps Safari shift-free.
+// The SVG fallback copies the hero and aligns its dot grid with the page.
 const Scene: React.FC<{ dark: boolean; grid: string; scale?: number }> = ({
   dark,
   grid,
@@ -162,14 +139,8 @@ const Scene: React.FC<{ dark: boolean; grid: string; scale?: number }> = ({
   );
 };
 
-// Stage height — used by the outer frame AND the inner wrap; they MUST match so
-// the in-place filter region covers the whole stage. Single source of truth.
 const STAGE_H = "min(500px, 66vh)";
 const REST = { x: 0.5, y: 0.46 };
-// The lens auto-drifts in this clamped oval when the cursor's away — the original
-// wide/quick sweep. Centred at cy 0.46 (not the original 0.31): in-place has no
-// source bleed, so the orbit has to stay inside the clamp.
-const ORBIT = { cx: 0.5, cy: 0.46, rx: 0.31, ry: 0.16, speed: 0.45 };
 // Press-to-grow: holding the pointer swells the lens by this factor.
 const GROW_SCALE = 1.22;
 
@@ -187,184 +158,194 @@ export const GlassDemo: React.FC<{
   // fit a ~390px viewport (the floating controls are hidden there).
   const scale = mobile ? 0.52 : 1;
   const stageRef = useRef<HTMLDivElement>(null);
-  const x = useMemo(() => glassValue(REST.x), []); // eslint-disable-line react-hooks/exhaustive-deps
-  const y = useMemo(() => glassValue(REST.y), []); // eslint-disable-line react-hooks/exhaustive-deps
-  const target = useRef<{ x: number; y: number } | null>(null);
-  // Cached stage rect so onMove doesn't force a reflow on every pointer move —
-  // the stage only moves on resize, which refreshes this in the measure effect.
+  const sceneRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const rectRef = useRef<DOMRect | null>(null);
-
-  // Honour prefers-reduced-motion: park the auto-drift (cursor-follow still works).
-  const [reduce, setReduce] = useState(false);
-  useEffect(() => {
-    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const sync = () => setReduce(mq.matches);
-    sync();
-    mq.addEventListener("change", sync);
-    return () => mq.removeEventListener("change", sync);
-  }, []);
-
-  // Base lens size from the panel (full-px; the panel carries half-extents, so
-  // double them). Re-derived only when you drag the Lens sliders.
-  const baseW = (lens.lensW ?? 150) * 2 * scale;
-  const baseH = (lens.lensH ?? 150) * 2 * scale;
-  const baseR = (lens.borderRadius ?? (lens.lensW ?? 150)) * scale;
-  const baseRef = useRef({ w: baseW, h: baseH, r: baseR });
-  baseRef.current = { w: baseW, h: baseH, r: baseR };
-
-  // Press-to-grow rides on the SVG filter via motion values: holding the pointer
-  // swells the lens (a critically-damped spring 1 → GROW_SCALE and back) WITHOUT
-  // re-rasterizing the map every frame — it re-sharpens when the spring settles.
-  // (The dot-grid, not motion-valued size, was what mis-sized the lens before.)
-  const lw = useMemo(() => glassValue(baseW), []); // eslint-disable-line react-hooks/exhaustive-deps
-  const lh = useMemo(() => glassValue(baseH), []); // eslint-disable-line react-hooks/exhaustive-deps
-  const lr = useMemo(() => glassValue(baseR), []); // eslint-disable-line react-hooks/exhaustive-deps
-  const press = useRef({ c: 1, t: 1, raf: 0 });
-  const applySize = () => {
-    const { w, h, r } = baseRef.current;
-    const k = press.current.c;
-    lw.set(w * k);
-    lh.set(h * k);
-    lr.set(r * k);
+  const [layout, setLayout] = useState({ key: "", grid: "0px 0px" });
+  const base = {
+    w: (lens.lensW ?? 150) * 2 * scale,
+    h: (lens.lensH ?? 150) * 2 * scale,
+    radius: (lens.borderRadius ?? lens.lensW ?? 150) * scale,
   };
-  // Keep the rendered size in sync when the Lens sliders change.
-  useEffect(applySize, [baseW, baseH, baseR]); // eslint-disable-line react-hooks/exhaustive-deps
-  const springPress = () => {
-    const p = press.current;
-    cancelAnimationFrame(p.raf);
-    const step = () => {
-      p.c += (p.t - p.c) * 0.2;
-      if (Math.abs(p.t - p.c) < 0.002) p.c = p.t;
-      applySize();
-      if (p.c !== p.t) p.raf = requestAnimationFrame(step);
-    };
-    p.raf = requestAnimationFrame(step);
-  };
-  const onDown = () => {
-    press.current.t = GROW_SCALE;
-    springPress();
-  };
-  const releasePress = () => {
-    press.current.t = 1;
-    springPress();
-  };
+  const baseRef = useRef(base);
+  baseRef.current = base;
+  const x = useMemo(() => glassValue(REST.x), []);
+  const y = useMemo(() => glassValue(REST.y), []);
+  const lw = useMemo(() => glassValue(base.w), []);
+  const lh = useMemo(() => glassValue(base.h), []);
+  const lr = useMemo(() => glassValue(base.radius), []);
+  const motion = useRef({
+    frame: 0,
+    last: 0,
+    scale: 1,
+    pressed: false,
+    target: null as { x: number; y: number } | null,
+  });
+  const reduce = useRef(false);
+  const drawRef = useRef<
+    (geometry: {
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      radius: number;
+    }) => void
+  >(() => {});
 
-  const [stage, setStage] = useState({ w: 0, h: 0 });
-  // Background-position that aligns the scene-copy's dots with the whole-page grid
-  // (anchored to the viewport): shift by the canvas's on-screen offset, mod tile.
-  const [gridPos, setGridPos] = useState("0px 0px");
+  const step = useCallback(
+    function tick(now: number) {
+      const m = motion.current;
+      m.frame = 0;
+      const rect = rectRef.current;
+      if (!rect || !rect.width || !rect.height) return;
+      const dt = m.last ? Math.min((now - m.last) / (1000 / 60), 3) : 1;
+      const approach = (
+        value: number,
+        target: number,
+        ease: number,
+        epsilon: number,
+      ) => {
+        if (reduce.current || Math.abs(target - value) < epsilon) return target;
+        return target + (value - target) * Math.pow(1 - ease, dt);
+      };
+      const clamp = (center: number, half: number) => {
+        const edge = Math.min(half, 0.5);
+        return Math.max(edge, Math.min(1 - edge, center));
+      };
+      const targetScale = m.pressed ? GROW_SCALE : 1;
+      m.scale = approach(m.scale, targetScale, 0.2, 0.002);
+      const w = baseRef.current.w * m.scale;
+      const h = baseRef.current.h * m.scale;
+      const radius = baseRef.current.radius * m.scale;
+      const target = m.target ?? REST;
+      const tx = clamp(target.x, w / (2 * rect.width));
+      const ty = clamp(target.y, h / (2 * rect.height));
+      const nx = m.target ? tx : approach(x.get(), tx, 0.2, 0.0007);
+      const ny = m.target ? ty : approach(y.get(), ty, 0.2, 0.0007);
 
-  // COPY LOUPE: the lens refracts a COPY of the scene (pixelUnits / userSpaceOnUse).
-  // That path has source bleed and normalizes aspect internally via the diagonal,
-  // so the per-axis scaleX/scaleY correction the in-place path needs is unnecessary
-  // here — the optics pass straight through. Glass also clamps the lens to the
-  // surface in pixelUnits mode, so the cursor/orbit only needs a gentle box.
-  const clampBox = useMemo(() => {
-    const { w, h } = stage;
-    if (!(w > 0 && h > 0))
-      return { xlo: 0.18, xhi: 0.82, ylo: 0.28, yhi: 0.72 };
-    const px = baseW / 2 / w;
-    const py = baseH / 2 / h;
-    return { xlo: px, xhi: 1 - px, ylo: py, yhi: 1 - py };
-  }, [stage, baseW, baseH]);
+      lw.set(w);
+      lh.set(h);
+      lr.set(radius);
+      x.set(nx);
+      y.set(ny);
+      drawRef.current({ x: nx, y: ny, w, h, radius });
+
+      if (nx !== tx || ny !== ty || m.scale !== targetScale) {
+        m.last = now;
+        m.frame = requestAnimationFrame(tick);
+      } else {
+        m.last = 0;
+      }
+    },
+    [x, y, lw, lh, lr],
+  );
+
+  const requestFrame = useCallback(() => {
+    const m = motion.current;
+    if (!m.frame) m.frame = requestAnimationFrame(step);
+  }, [step]);
 
   useLayoutEffect(() => {
-    const el = stageRef.current;
-    if (!el) return;
+    const element = stageRef.current;
+    if (!element) return;
     const measure = () => {
-      const er = el.getBoundingClientRect();
-      rectRef.current = er;
-      setStage((prev) =>
-        prev.w === er.width && prev.h === er.height
-          ? prev
-          : { w: er.width, h: er.height },
+      const rect = element.getBoundingClientRect();
+      rectRef.current = rect;
+      const key = [
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        window.devicePixelRatio,
+      ].join(",");
+      const ox = -(((rect.left % DOT_TILE) + DOT_TILE) % DOT_TILE);
+      const oy = -(((rect.top % DOT_TILE) + DOT_TILE) % DOT_TILE);
+      setLayout((previous) =>
+        previous.key === key ? previous : { key, grid: ox + "px " + oy + "px" },
       );
-      const ox = -(((er.left % DOT_TILE) + DOT_TILE) % DOT_TILE);
-      const oy = -(((er.top % DOT_TILE) + DOT_TILE) % DOT_TILE);
-      setGridPos(`${ox}px ${oy}px`);
+      requestFrame();
     };
     measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
     window.addEventListener("resize", measure);
     return () => {
-      ro.disconnect();
+      observer.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, []);
+  }, [requestFrame]);
 
-  // The lens FOLLOWS THE CURSOR, and gently auto-drifts in a clamped orbit when
-  // idle. Affordable now the refracted content is light (no dot-grid): the orbit
-  // keeps moving but the writes are tiny eases, so WebKit re-filters a cheap
-  // still-ish frame. On hover the cursor takes over (snappier ease). The target
-  // is clamped so the bleed-less lens never runs off the frame.
-  const clampRef = useRef(clampBox);
-  clampRef.current = clampBox;
-  const reduceRef = useRef(reduce);
-  reduceRef.current = reduce;
   useEffect(() => {
-    let raf = 0;
-    const start = typeof performance !== "undefined" ? performance.now() : 0;
-    const clamp = (v: number, lo: number, hi: number) =>
-      Math.max(lo, Math.min(hi, v));
-    const tick = (now: number) => {
-      raf = requestAnimationFrame(tick);
-      const t = target.current;
-      const c = clampRef.current;
-      let tx: number;
-      let ty: number;
-      if (t) {
-        tx = clamp(t.x, c.xlo, c.xhi);
-        ty = clamp(t.y, c.ylo, c.yhi);
-      } else if (reduceRef.current) {
-        // reduced motion: hold at rest, no drift
-        tx = REST.x;
-        ty = REST.y;
-      } else {
-        // gentle auto-drift, clamped to stay in the bleed-less frame
-        const a = ((now - start) / 1000) * ORBIT.speed;
-        // sin negated → orbit runs the opposite way round the oval.
-        tx = clamp(ORBIT.cx + ORBIT.rx * Math.cos(a), c.xlo, c.xhi);
-        ty = clamp(ORBIT.cy - ORBIT.ry * Math.sin(a), c.ylo, c.yhi);
-      }
-      const cx = x.get();
-      const cy = y.get();
-      // snappier chasing the cursor, gentler for the idle drift
-      const ease = t ? 0.3 : 0.14;
-      const nx = cx + (tx - cx) * ease;
-      const ny = cy + (ty - cy) * ease;
-      if (Math.abs(nx - cx) > 0.0003 || Math.abs(ny - cy) > 0.0003) {
-        x.set(nx);
-        y.set(ny);
-      }
+    const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const sync = () => {
+      reduce.current = preference.matches;
+      requestFrame();
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [x, y]);
+    sync();
+    preference.addEventListener("change", sync);
+    const m = motion.current;
+    return () => {
+      preference.removeEventListener("change", sync);
+      cancelAnimationFrame(m.frame);
+      m.frame = 0;
+    };
+  }, [requestFrame]);
 
-  const onMove = (e: React.PointerEvent) => {
-    const r = rectRef.current ?? stageRef.current?.getBoundingClientRect();
-    if (!r) return;
-    target.current = {
-      x: (e.clientX - r.left) / r.width,
-      y: (e.clientY - r.top) / r.height,
+  useLayoutEffect(
+    () => requestFrame(),
+    [base.w, base.h, base.radius, requestFrame],
+  );
+
+  const { draw, fallback } = usePlaygroundGlass({
+    canvas: canvasRef,
+    stage: stageRef,
+    content: sceneRef,
+    lens,
+    base,
+    maxScale: GROW_SCALE,
+    dark,
+    layoutKey: layout.key + ":" + scale,
+    requestFrame,
+  });
+  useLayoutEffect(() => {
+    drawRef.current = draw;
+  }, [draw]);
+
+  const onMove = (event: React.PointerEvent) => {
+    if (!event.isPrimary) return;
+    const rect = rectRef.current;
+    if (!rect || !rect.width || !rect.height) return;
+    motion.current.target = {
+      x: (event.clientX - rect.left) / rect.width,
+      y: (event.clientY - rect.top) / rect.height,
     };
+    requestFrame();
+  };
+  const onDown = (event: React.PointerEvent) => {
+    if (!event.isPrimary || event.button !== 0) return;
+    motion.current.pressed = true;
+    onMove(event);
+  };
+  const releasePress = () => {
+    motion.current.pressed = false;
+    requestFrame();
   };
 
   return (
-    // SEAMLESS: the stage is frameless — the whole-page dot grid shows straight
-    // through it (the content sits on it crisp), and a loupe roams over the top.
-    // COPY method — the loupe refracts a COPY of the page (grid-aligned dots +
-    // content), so it bends EVERYTHING under it, dots included, with no seam to the
-    // flat grid around it. The Glass overlay shows only inside the lens shape.
     <div
       ref={stageRef}
       onPointerMove={onMove}
       onPointerDown={onDown}
-      onPointerUp={releasePress}
-      onPointerCancel={releasePress}
+      onPointerUp={(event) => {
+        if (event.isPrimary) releasePress();
+      }}
+      onPointerCancel={(event) => {
+        if (!event.isPrimary) return;
+        motion.current.target = null;
+        releasePress();
+      }}
       onPointerLeave={() => {
-        target.current = null;
+        motion.current.target = null;
         releasePress();
       }}
       style={{
@@ -374,22 +355,34 @@ export const GlassDemo: React.FC<{
         height: mobile ? "min(330px, 42vh)" : STAGE_H,
         touchAction: "none",
         cursor: "crosshair",
+        overflow: "hidden",
       }}
     >
-      {/* crisp content — transparent, so the whole-page grid shows through */}
-      <StageContent dark={dark} scale={scale} />
-      {/* the loupe — refracts a grid-aligned COPY of the page, bounded to the lens */}
-      <Glass
-        refract={<Scene dark={dark} grid={gridPos} scale={scale} />}
-        pixelUnits
-        behind={(dark ? DARK : LIGHT).pageBg}
-        optics={lens}
-        center={{ x, y }}
-        width={lw}
-        height={lh}
-        radius={lr}
-        style={{ position: "absolute", inset: 0 }}
-      />
+      <StageContent dark={dark} scale={scale} contentRef={sceneRef} />
+      {fallback ? (
+        <Glass
+          refract={<Scene dark={dark} grid={layout.grid} scale={scale} />}
+          pixelUnits
+          behind={(dark ? DARK : LIGHT).pageBg}
+          optics={lens}
+          center={{ x, y }}
+          width={lw}
+          height={lh}
+          radius={lr}
+          style={{ position: "absolute", inset: 0 }}
+        />
+      ) : (
+        <canvas
+          ref={canvasRef}
+          aria-hidden
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            pointerEvents: "none",
+          }}
+        />
+      )}
     </div>
   );
 };

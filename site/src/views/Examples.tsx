@@ -198,10 +198,17 @@ const Section: React.FC<{
   </section>
 );
 
+const DemoSwitch: React.FC<
+  Omit<React.ComponentProps<typeof GlassSwitch>, "checked">
+> = (props) => {
+  const [checked, setChecked] = useState(true);
+  return (
+    <GlassSwitch {...props} checked={checked} onCheckedChange={setChecked} />
+  );
+};
+
 export const Examples: React.FC = () => {
   const { t, toggle } = useTheme();
-  const [on, setOn] = useState(true);
-  const [v, setV] = useState(62);
   const controlSurface = t.name === "dark" ? "#0a0a0c" : "#e9ebf0";
 
   return (
@@ -234,7 +241,8 @@ export const Examples: React.FC = () => {
         >
           Real, restylable UI built on <Code t={t}>&lt;Glass&gt;</Code>. Frosted
           panels, interactive controls and a video player, each refracting live
-          content. Every one is a full, accessible component; copy it and own it.
+          content. Every one is a full, accessible component; copy it and own
+          it.
         </p>
 
         <Section
@@ -300,9 +308,7 @@ export const Examples: React.FC = () => {
             href={`${EXAMPLES}/GlassSwitch.tsx`}
             center
           >
-            <GlassSwitch
-              checked={on}
-              onCheckedChange={setOn}
+            <DemoSwitch
               width={84}
               height={32}
               tintBlur={5}
@@ -321,8 +327,7 @@ export const Examples: React.FC = () => {
             center
           >
             <GlassSlider
-              value={v}
-              onValueChange={setV}
+              defaultValue={62}
               min={0}
               max={100}
               width={280}

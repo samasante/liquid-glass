@@ -1,3 +1,42 @@
 /* Tailwind v4 — site only (examples / playground / sandbox). The library itself
    has no Tailwind dependency; it reads computed styles and works with any CSS. */
 @import "tailwindcss";
+
+@media (max-width: 400px) {
+  .site-header { flex-wrap: wrap; }
+  .site-header nav { order: 1; flex-basis: 100%; }
+}
+
+.glass-settings-sheet::backdrop { background: rgb(0 0 0 / 40%); }
+
+/* A native range keeps the focus, keyboard and touch behavior of the control
+   without compositing another refraction surface for every setting. */
+.playground-range {
+  appearance: none;
+  max-width: 100%;
+  height: 20px;
+  margin: 0;
+  cursor: pointer;
+  background: linear-gradient(to right, #0a84ff var(--fill), var(--track) var(--fill))
+    center / 100% 4px no-repeat;
+}
+.playground-range::-webkit-slider-thumb {
+  appearance: none;
+  width: 30px;
+  height: 20px;
+  border-radius: 999px;
+  background: white;
+  box-shadow: 0 1px 5px #0005;
+}
+.playground-range::-moz-range-thumb {
+  width: 30px;
+  height: 20px;
+  border: 0;
+  border-radius: 999px;
+  background: white;
+  box-shadow: 0 1px 5px #0005;
+}
+.playground-range:focus-visible {
+  outline: 2px solid #4c9aff;
+  outline-offset: 3px;
+}

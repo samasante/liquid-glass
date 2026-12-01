@@ -1,5 +1,4 @@
 import React, { useRef, useState } from "react";
-import { GlassSlider } from "../../../examples/GlassSlider";
 import type { GlassOptics } from "@samasante/liquid-glass";
 
 /** A full lens config: the public optics look bag plus the demo's editable
@@ -12,15 +11,13 @@ export type GlassConfig = Partial<GlassOptics> & {
 };
 
 /**
- * The lens controls, built from the library's own glass slider and presented as
- * a draggable, frosted macOS "Settings" window. Dogfoods the package: the thing
- * tuning the glass is glass.
+ * The playground's native tuning controls. The full refracting slider is
+ * demonstrated separately on the Examples page.
  */
 
 const sans =
   "-apple-system, 'SF Pro Text', ui-sans-serif, system-ui, sans-serif";
 const mono = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace";
-const ACCENT = "#0a84ff";
 
 type F = {
   key: keyof GlassConfig;
@@ -59,12 +56,12 @@ const GLASS_GROUPS: Group[] = [
     // The bend through the BODY of the glass + the chromatic fringe it produces.
     title: "Refraction",
     fields: [
-      { key: "strength", label: "Strength", min: 0, max: 0.3, step: 0.01 },
+      { key: "strength", label: "Strength", min: 0, max: 0.3, step: 0.005 },
       // depth is a 0..1 fraction — how far the bend reaches in. Low = a thin rim;
       // near 1 = the refraction fills the whole shape (un-gates the dome).
-      { key: "depth", label: "Depth", min: 0, max: 1, step: 0.05 },
+      { key: "depth", label: "Depth", min: 0, max: 1, step: 0.01 },
       // curvature is a 0..1 fraction — the convex dome (centre magnification).
-      { key: "curvature", label: "Curvature", min: 0, max: 1, step: 0.05 },
+      { key: "curvature", label: "Curvature", min: 0, max: 1, step: 0.01 },
       { key: "dispersion", label: "Dispersion", min: 0, max: 2, step: 0.05 },
     ],
   },
@@ -73,7 +70,7 @@ const GLASS_GROUPS: Group[] = [
     // "Bend" rather than "Refraction" so it doesn't echo the Refraction group.
     title: "Edge",
     fields: [
-      { key: "bend", label: "Bend", min: 0, max: 1, step: 0.05 },
+      { key: "bend", label: "Bend", min: 0, max: 1, step: 0.01 },
       { key: "bendWidth", label: "Width", min: 0.04, max: 0.3, step: 0.01 },
     ],
   },
@@ -84,7 +81,7 @@ const GLASS_GROUPS: Group[] = [
       { key: "sheen", label: "Intensity", min: 0, max: 2, step: 0.05 },
       { key: "sheenWidth", label: "Thickness", min: 1, max: 10, step: 0.5 },
       { key: "specular", label: "Specular", min: 0, max: 2.5, step: 0.05 },
-      { key: "sheenAngle", label: "Angle", min: 0, max: 180, step: 5 },
+      { key: "sheenAngle", label: "Angle", min: 0, max: 180, step: 1 },
     ],
   },
   {
@@ -153,16 +150,9 @@ export const GlassControlPanel: React.FC<{
 }) => {
   const isLens = section === "lens";
   const groups = isLens ? LENS_GROUPS : GLASS_GROUPS;
-  const [pos, setPos] = useState(() => ({
-    x:
-      typeof window !== "undefined"
-        ? align === "left"
-          ? 24
-          : window.innerWidth - 324
-        : 600,
-    y: 84,
-  }));
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
   const drag = useRef<{ dx: number; dy: number } | null>(null);
+  const top = pos ? `clamp(68px, ${pos.y}px, 100dvh - 120px)` : "84px";
 
   // A proper frosted-window palette for each scheme (light gets a lighter,
   // softer-shadow treatment — the dark drop-shadow looked heavy on a light page).
@@ -182,9 +172,7 @@ export const GlassControlPanel: React.FC<{
         btnText: "#fff",
         resetOn: "rgba(255,255,255,0.82)",
         resetOff: "rgba(255,255,255,0.34)",
-        surface: "#15151a",
         track: "#48484e",
-        scheme: "dark" as const,
       }
     : {
         bg: "rgba(252,252,254,0.72)",
@@ -201,9 +189,7 @@ export const GlassControlPanel: React.FC<{
         btnText: "#0a0b0d",
         resetOn: "rgba(0,0,0,0.72)",
         resetOff: "rgba(0,0,0,0.3)",
-        surface: "#f1f1f5",
         track: "#cdced6",
-        scheme: "light" as const,
       };
 
   // Apply a slider, fanning out to the granular engine params it drives
@@ -230,10 +216,11 @@ export const GlassControlPanel: React.FC<{
             }
           : {
               position: "fixed",
-              left: pos.x,
-              top: pos.y,
+              left: pos ? `clamp(8px, ${pos.x}px, 100vw - 308px)` : align === "left" ? 24 : undefined,
+              right: !pos && align === "right" ? 24 : undefined,
+              top,
               width: 300,
-              maxHeight: "calc(100vh - 120px)",
+              maxHeight: `calc(100dvh - ${top} - 12px)`,
               zIndex: 60,
               display: "flex",
               flexDirection: "column",
@@ -252,19 +239,20 @@ export const GlassControlPanel: React.FC<{
       {!embedded && (
       <div
         onPointerDown={(e) => {
-          drag.current = { dx: e.clientX - pos.x, dy: e.clientY - pos.y };
-          (e.target as HTMLElement).setPointerCapture(e.pointerId);
+          if (!e.isPrimary || e.button !== 0) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          drag.current = { dx: e.clientX - rect.left, dy: e.clientY - rect.top };
+          e.currentTarget.setPointerCapture(e.pointerId);
         }}
         onPointerMove={(e) => {
-          if (!drag.current) return;
+          if (!drag.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
           setPos({
             x: Math.max(8, e.clientX - drag.current.dx),
             y: Math.max(8, e.clientY - drag.current.dy),
           });
         }}
-        onPointerUp={(e) => {
+        onLostPointerCapture={() => {
           drag.current = null;
-          (e.target as HTMLElement).releasePointerCapture?.(e.pointerId);
         }}
         style={{
           display: "flex",
@@ -325,6 +313,8 @@ export const GlassControlPanel: React.FC<{
         {groups.map((group) => (
           <div
             key={group.title}
+            role="group"
+            aria-label={group.title}
             style={{ display: "flex", flexDirection: "column", gap: 13 }}
           >
             <div
@@ -340,6 +330,7 @@ export const GlassControlPanel: React.FC<{
             </div>
             {group.fields.map((f) => {
               const v = (value[f.key] as number) ?? 0;
+              const max = typeof f.max === "function" ? f.max(value) : f.max;
               return (
                 <div
                   key={String(f.key)}
@@ -363,23 +354,20 @@ export const GlassControlPanel: React.FC<{
                       {fmt(v)}
                     </span>
                   </div>
-                  <GlassSlider
+                  <input
+                    className="playground-range"
+                    type="range"
                     value={v}
-                    onValueChange={(nv) => set(f, nv)}
+                    onChange={(event) => set(f, event.currentTarget.valueAsNumber)}
                     min={f.min}
-                    max={typeof f.max === "function" ? f.max(value) : f.max}
+                    max={max}
                     step={f.step}
-                    width={sliderWidth}
-                    thumbHeight={20}
-                    thumbWidth={30}
-                    height={4}
-                    tintBlur={3}
-                    filterResolution={1}
-                    scheme={p.scheme}
-                    trackColor={p.track}
-                    activeColor={ACCENT}
-                    surface={p.surface}
-                    ariaLabel={f.label}
+                    aria-label={f.label}
+                    style={{
+                      width: sliderWidth,
+                      "--track": p.track,
+                      "--fill": `${100 * (v - f.min) / (max - f.min)}%`,
+                    } as React.CSSProperties}
                   />
                 </div>
               );

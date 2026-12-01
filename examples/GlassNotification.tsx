@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useRef, useState } from "react";
+import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Glass, type GlassOptics } from "@samasante/liquid-glass";
 
 /**
@@ -85,7 +85,11 @@ const useSize = () => {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const measure = () => setSize({ w: el.clientWidth, h: el.clientHeight });
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
@@ -123,6 +127,44 @@ export const GlassNotification: React.FC<GlassNotificationProps> = ({
   const cardLeft = Math.round((w - panelW) / 2);
   const cardTop = Math.round((h - PANEL_H) / 2);
 
+  const glass = useMemo(() => {
+    if (!ready) return null;
+    return (
+      <Glass
+        optics={{ ...PANEL_LENS, ...lens }}
+        unstable_lens={{ cacheWallpaper: true }}
+        brightnessInFilter
+        width={panelW}
+        height={PANEL_H}
+        radius={PANEL_RADIUS}
+        refract={
+          <div
+            aria-hidden
+            style={{
+              position: "absolute",
+              left: -cardLeft,
+              top: -cardTop,
+              width: w,
+              height: h,
+              background: wallpaper,
+              backgroundSize: "cover",
+              backgroundPosition: "center",
+            }}
+          />
+        }
+        behind="#c8569f"
+        style={{
+          position: "absolute",
+          left: cardLeft,
+          top: cardTop,
+          width: panelW,
+          height: PANEL_H,
+          borderRadius: PANEL_RADIUS,
+        }}
+      />
+    );
+  }, [ready, lens, panelW, cardLeft, cardTop, w, h, wallpaper]);
+
   return (
     <div
       ref={ref}
@@ -138,40 +180,7 @@ export const GlassNotification: React.FC<GlassNotificationProps> = ({
       <Wallpaper bg={wallpaper} />
       {ready && (
         <>
-          {/* The glass card: a real lens refracting a position-matched copy of the
-              wallpaper. Placed directly (no clip-path wrapper) so the SVG filter
-              renders cleanly. */}
-          <Glass
-            optics={{ ...PANEL_LENS, ...lens }}
-            brightnessInFilter
-            width={panelW}
-            height={PANEL_H}
-            radius={PANEL_RADIUS}
-            refract={
-              <div
-                aria-hidden
-                style={{
-                  position: "absolute",
-                  left: -cardLeft,
-                  top: -cardTop,
-                  width: w,
-                  height: h,
-                  background: wallpaper,
-                  backgroundSize: "cover",
-                  backgroundPosition: "center",
-                }}
-              />
-            }
-            behind="#c8569f"
-            style={{
-              position: "absolute",
-              left: cardLeft,
-              top: cardTop,
-              width: panelW,
-              height: PANEL_H,
-              borderRadius: PANEL_RADIUS,
-            }}
-          />
+          {glass}
           {/* Card content + the panel edge — crisp, on top of the glass. Same box
               as the <Glass> beneath it; the border traces the frosted edge. */}
           <div

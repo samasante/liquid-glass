@@ -1,5 +1,10 @@
-import React, { useEffect, useRef } from "react";
-import { GlassMotionValue } from "./signal";
+import React, { useEffect, useLayoutEffect, useRef } from "react";
+import {
+  cancelGlassFrame,
+  type GlassMotionValue,
+  isGlassMotionValue,
+  scheduleGlassFrame,
+} from "./signal";
 
 /**
  * Opt-in motion helpers for building interactive glass controls: a
@@ -26,41 +31,39 @@ const VEL_DT_MAX = 0.03;
 /**
  * Velocity-driven squash-and-stretch spring. Watches a position signal, derives
  * its velocity, and runs an underdamped spring on `stretch` toward
- * `min(STRETCH_CEILING, max(speed-response, hold))`. While `holdRef.current` > 0
- * (press-and-hold) the lens stays stretched. `stretch` then drives
+ * `min(STRETCH_CEILING, max(speed-response, hold))`. A reactive hold value
+ * lets the spring sleep at its held target and wake when the hold changes.
+ * With a ref, use `kickRef` to start the spring when pressing in place.
+ * `stretch` then drives
  * lensW · (1 − 0.2·s) and lensH · (1 + 0.4·s).
  */
 export const useLensWobble = (
   position: GlassMotionValue,
   stretch: GlassMotionValue,
-  holdRef: React.MutableRefObject<number>,
-  kickRef: React.MutableRefObject<() => void>,
+  hold: React.MutableRefObject<number> | GlassMotionValue,
+  kickRef?: React.MutableRefObject<() => void>,
 ) => {
   useEffect(() => {
-    let frame = 0;
     let displacement = 0;
     let speedValue = 0; // d(displacement)/dt
     let prevStamp = 0;
     let prevPosition = position.get();
     let active = false;
+    const holdSignal = isGlassMotionValue(hold) ? hold : undefined;
+    const readHold = isGlassMotionValue(hold)
+      ? () => hold.get()
+      : () => hold.current;
 
-    const stretchTarget = (pointerSpeed: number) => {
+    const stretchTarget = (pointerSpeed: number, held: number) => {
       const fromSpeed = Math.pow(pointerSpeed, SPEED_SHAPE) / SPEED_DIVISOR;
       const responsive =
         fromSpeed < STRETCH_CEILING ? fromSpeed : STRETCH_CEILING;
-      const held = holdRef.current;
       const raised = responsive > held ? responsive : held;
       return raised < STRETCH_CEILING ? raised : STRETCH_CEILING;
     };
 
-    const settled = (pointerSpeed: number) =>
-      Math.abs(displacement) < 6e-4 &&
-      Math.abs(speedValue) < 6e-3 &&
-      pointerSpeed < 6e-3 &&
-      holdRef.current === 0;
-
     const step = (now: number) => {
-      const gap = (now - prevStamp) / 1e3;
+      const gap = Math.max(0, (now - prevStamp) / 1e3);
       const dt = gap < MAX_STEP ? gap : MAX_STEP;
       prevStamp = now;
 
@@ -70,21 +73,28 @@ export const useLensWobble = (
       const pointerSpeed = Math.abs((pos - prevPosition) / velDt);
       prevPosition = pos;
 
-      const target = stretchTarget(pointerSpeed);
+      const held = readHold();
+      const target = stretchTarget(pointerSpeed, held);
       // Explicit Euler on a damped harmonic oscillator about `target`.
       const accel =
         SPRING_STIFFNESS * (target - displacement) -
         SPRING_DAMPING * speedValue;
       speedValue += accel * dt;
       displacement += speedValue * dt;
-      stretch.set(displacement);
-
-      if (settled(pointerSpeed)) {
+      if (
+        (holdSignal || held === 0) &&
+        Math.abs(displacement - target) < 6e-4 &&
+        Math.abs(speedValue) < 6e-3 &&
+        pointerSpeed < 6e-3
+      ) {
         active = false;
-        stretch.set(0);
+        speedValue = 0;
+        displacement = stretchTarget(0, held);
+        stretch.set(displacement);
         return;
       }
-      frame = requestAnimationFrame(step);
+      stretch.set(displacement);
+      scheduleGlassFrame(step);
     };
 
     const begin = () => {
@@ -92,17 +102,20 @@ export const useLensWobble = (
       active = true;
       prevStamp = performance.now();
       prevPosition = position.get();
-      frame = requestAnimationFrame(step);
+      scheduleGlassFrame(step);
     };
 
-    kickRef.current = begin;
+    if (kickRef) kickRef.current = begin;
     const detach = position.on("change", begin);
+    const detachHold = holdSignal?.on("change", begin);
+    if (holdSignal?.get()) begin();
     return () => {
       detach();
-      cancelAnimationFrame(frame);
-      kickRef.current = () => {};
+      detachHold?.();
+      cancelGlassFrame(step);
+      if (kickRef) kickRef.current = () => {};
     };
-  }, [position, stretch, holdRef, kickRef]);
+  }, [position, stretch, hold, kickRef]);
 };
 
 /**
@@ -128,7 +141,7 @@ export const GlassDiv = React.forwardRef<
 >(({ x, scaleX, scaleY, style, children, ...rest }, forwardedRef) => {
   const nodeRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const node = nodeRef.current;
     if (!node) return;
     const sources = [x, scaleX, scaleY].filter(
@@ -145,8 +158,21 @@ export const GlassDiv = React.forwardRef<
       node.style.transform = transform;
     };
     compose();
-    const detaches = sources.map((v) => v.on("change", compose));
-    return () => detaches.forEach((off) => off());
+    let queued = false;
+    let disposed = false;
+    const update = () => {
+      if (queued) return;
+      queued = true;
+      queueMicrotask(() => {
+        queued = false;
+        if (!disposed) compose();
+      });
+    };
+    const detaches = sources.map((v) => v.on("change", update));
+    return () => {
+      disposed = true;
+      detaches.forEach((off) => off());
+    };
   }, [x, scaleX, scaleY]);
 
   return (

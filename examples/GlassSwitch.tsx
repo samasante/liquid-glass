@@ -238,9 +238,8 @@ export const GlassSwitch: React.FC<GlassSwitchProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const holdRef = useRef(0);
-  const kickWobbleRef = useRef<() => void>(() => {});
-  useLensWobble(mv.thumbX, mv.stretch, holdRef, kickWobbleRef);
+  const hold = useMemo(() => glassValue(0), []);
+  useLensWobble(mv.thumbX, mv.stretch, hold);
 
   const expand = (anim: typeof EXPAND_ANIM) => {
     animateGlassValue(mv.halfW, 1.5 * restHalfWRef.current, anim);
@@ -272,11 +271,10 @@ export const GlassSwitch: React.FC<GlassSwitchProps> = ({
     forceExpandedRef.current = forceExpanded;
     if (forceExpanded) {
       expand(EXPAND_ANIM);
-      holdRef.current = 0.175;
-      kickWobbleRef.current();
+      hold.set(0.175);
     } else {
       collapse(COLLAPSE_ANIM);
-      holdRef.current = 0;
+      hold.set(0);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [forceExpanded]);
@@ -304,6 +302,7 @@ export const GlassSwitch: React.FC<GlassSwitchProps> = ({
   useEffect(
     () => () => {
       mountedRef.current = false;
+      thumbAnimRef.current?.stop();
       clearTimeout(holdTimeoutRef.current);
       clearTimeout(collapseTimeoutRef.current);
       if (pointerIdRef.current !== null && hitAreaRef.current) {
@@ -318,7 +317,7 @@ export const GlassSwitch: React.FC<GlassSwitchProps> = ({
     [],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (dragging || stateRef.current === "tap") return;
     thumbAnimRef.current = animateGlassValue(
       mv.thumbX,
@@ -519,8 +518,7 @@ export const GlassSwitch: React.FC<GlassSwitchProps> = ({
                     stateRef.current = "hold";
                     thumbAnimRef.current?.stop();
                     expand(EXPAND_ANIM);
-                    holdRef.current = 0.175;
-                    kickWobbleRef.current();
+                    hold.set(0.175);
                   }
                 }, 170);
               }}
@@ -534,7 +532,7 @@ export const GlassSwitch: React.FC<GlassSwitchProps> = ({
                   startThumbXRef.current = mv.thumbX.get();
                   startClientXRef.current = e.clientX;
                   clearTimeout(holdTimeoutRef.current);
-                  holdRef.current = 0;
+                  hold.set(0);
                   if (stateRef.current !== "hold") {
                     stateRef.current = "hold";
                     expand(EXPAND_ANIM);
@@ -597,7 +595,7 @@ export const GlassSwitch: React.FC<GlassSwitchProps> = ({
                 } else if (stateRef.current === "hold") {
                   stateRef.current = "idle";
                   setDragging(false);
-                  holdRef.current = 0;
+                  hold.set(0);
                   collapse(COLLAPSE_ANIM);
                   thumbAnimRef.current = animateGlassValue(
                     mv.thumbX,
@@ -616,7 +614,7 @@ export const GlassSwitch: React.FC<GlassSwitchProps> = ({
                 if (e.pointerId !== pointerIdRef.current) return;
                 pointerIdRef.current = null;
                 clearTimeout(holdTimeoutRef.current);
-                holdRef.current = 0;
+                hold.set(0);
                 setDragging(false);
                 stateRef.current = "idle";
                 collapse(COLLAPSE_ANIM);

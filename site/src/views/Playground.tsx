@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { GlassDemo } from "../components/GlassDemo";
 import {
   GlassControlPanel,
@@ -8,19 +8,15 @@ import {
 } from "../components/GlassControlPanel";
 import { SiteHeader } from "../components/SiteHeader";
 import { useTheme, type Theme } from "../theme";
-import { useIsMobile } from "../useMedia";
+import { useIsMobile, useMediaQuery } from "../useMedia";
+import packageInfo from "../../../package.json";
 
-const VERSION = "v0.1.0";
 const mono = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace";
 const sans =
   "-apple-system, 'SF Pro Text', ui-sans-serif, system-ui, sans-serif";
 
-// The refraction + brightness veil + sheen all live INSIDE the SVG filter, so there's
-// one rasterized unit. strength is a fraction of the element; this <Glass>
-// is the full viewport, so ~0.06 gives a clean, strong bend.
+// The wide stage uses a clear interior with most of the bend near the rim.
 export const DEFAULT_LENS: GlassConfig = {
-  // Sam-tuned in real Safari on the playground (2026-06-22). A ~300px loupe; a
-  // light frost keeps the copy-path fast and crisp.
   lensW: 150,
   lensH: 150,
   borderRadius: 150,
@@ -28,19 +24,19 @@ export const DEFAULT_LENS: GlassConfig = {
   clipToShape: true,
   softEdge: true,
   splay: 0,
-  sheenAngle: 0,
+  sheenAngle: 38,
   sheenDark: false,
-  bend: 0.4,
-  bendWidth: 0.07,
-  depth: 0.95,
-  curvature: 0.5,
+  bend: 0.62,
+  bendWidth: 0.14,
+  depth: 0.48,
+  curvature: 0.34,
   dispersion: 0.2,
-  strength: 0.14,
+  strength: 0.105,
   frost: 1,
   brightness: 0,
-  specular: 1.55,
-  sheen: 1.2,
-  sheenWidth: 3.5,
+  specular: 1.2,
+  sheen: 0.85,
+  sheenWidth: 3,
   sheenFalloff: 1.7,
   glow: 0.1,
   glowSpread: 1,
@@ -130,9 +126,7 @@ const InstallChip: React.FC<{ t: Theme; mobile?: boolean }> = ({
   );
 };
 
-// Mobile control UX: a floating "Tune" button opens a frosted bottom sheet with
-// the same Lens + Settings controls (the fixed desktop windows would overlap the
-// hero on a phone). The sheet stays mounted so it can slide in/out.
+// The compact layout puts both groups of controls in one modal sheet.
 const TuneIcon: React.FC = () => (
   <svg
     width="16"
@@ -159,7 +153,10 @@ const MobileControls: React.FC<{
   dark: boolean;
   t: Theme;
 }> = ({ params, setParams, onShuffle, onReset, dirty, dark, t }) => {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
+  const close = () => dialog.current?.close();
   const [w, setW] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth : 402,
   );
@@ -176,7 +173,12 @@ const MobileControls: React.FC<{
       {/* Floating "Tune" button — hidden while the sheet is open. */}
       <button
         {...pressHandlers}
-        onClick={() => setOpen(true)}
+        ref={trigger}
+        onClick={() => {
+          dialog.current?.showModal();
+          setOpen(true);
+        }}
+        aria-haspopup="dialog"
         aria-label="Tune the glass"
         style={{
           position: "fixed",
@@ -207,32 +209,28 @@ const MobileControls: React.FC<{
         <TuneIcon /> Tune
       </button>
 
-      {/* Dim backdrop — tap to dismiss. */}
-      <div
-        onClick={() => setOpen(false)}
-        aria-hidden
-        style={{
-          position: "fixed",
-          inset: 0,
-          zIndex: 78,
-          background: "rgba(0,0,0,0.4)",
-          opacity: open ? 1 : 0,
-          pointerEvents: open ? "auto" : "none",
-          transition: "opacity 0.25s ease",
-        }}
-      />
-
-      {/* The sheet itself. */}
-      <div
-        role="dialog"
+      <dialog
+        ref={dialog}
+        className="glass-settings-sheet"
         aria-label="Glass controls"
+        onClose={() => {
+          setOpen(false);
+          trigger.current?.focus({ preventScroll: true });
+        }}
+        onClick={(event) => {
+          if (event.target === event.currentTarget && event.clientY < event.currentTarget.getBoundingClientRect().top) close();
+        }}
         style={{
           position: "fixed",
           left: 0,
           right: 0,
           bottom: 0,
-          zIndex: 80,
-          maxHeight: "84vh",
+          top: "auto",
+          margin: 0,
+          width: "100%",
+          maxWidth: "100%",
+          color: t.text,
+          maxHeight: "84dvh",
           overflowY: "auto",
           WebkitOverflowScrolling: "touch",
           padding: "8px 20px calc(28px + env(safe-area-inset-bottom))",
@@ -242,8 +240,6 @@ const MobileControls: React.FC<{
           borderTop: `0.5px solid ${t.chipBorder}`,
           borderRadius: "20px 20px 0 0",
           boxShadow: "0 -20px 60px rgba(0,0,0,0.4)",
-          transform: open ? "translateY(0)" : "translateY(100%)",
-          transition: "transform 0.32s cubic-bezier(0.32, 0.72, 0, 1)",
           fontFamily: sans,
         }}
       >
@@ -266,7 +262,7 @@ const MobileControls: React.FC<{
             }}
           />
           <button
-            onClick={() => setOpen(false)}
+            onClick={close}
             style={{
               position: "absolute",
               right: 0,
@@ -284,29 +280,31 @@ const MobileControls: React.FC<{
           </button>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-          <GlassControlPanel
-            embedded
-            sliderWidth={sliderW}
-            section="lens"
-            value={params}
-            dark={dark}
-            onChange={setParams}
-            onShuffle={() => {}}
-            onReset={() => {}}
-          />
-          <GlassControlPanel
-            embedded
-            sliderWidth={sliderW}
-            value={params}
-            dark={dark}
-            onChange={setParams}
-            onShuffle={onShuffle}
-            onReset={onReset}
-            dirty={dirty}
-          />
-        </div>
-      </div>
+        {open && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+            <GlassControlPanel
+              embedded
+              sliderWidth={sliderW}
+              section="lens"
+              value={params}
+              dark={dark}
+              onChange={setParams}
+              onShuffle={() => {}}
+              onReset={() => {}}
+            />
+            <GlassControlPanel
+              embedded
+              sliderWidth={sliderW}
+              value={params}
+              dark={dark}
+              onChange={setParams}
+              onShuffle={onShuffle}
+              onReset={onReset}
+              dirty={dirty}
+            />
+          </div>
+        )}
+      </dialog>
     </>
   );
 };
@@ -314,6 +312,7 @@ const MobileControls: React.FC<{
 export const Playground: React.FC = () => {
   const { dark, t, toggle } = useTheme();
   const mobile = useIsMobile();
+  const compact = useMediaQuery("(max-width: 1024px), (max-height: 580px)");
   const [params, setParams] = useState<GlassConfig>(DEFAULT_LENS);
 
   const handleShuffle = () => setParams((p) => shuffleParams(p));
@@ -336,7 +335,7 @@ export const Playground: React.FC = () => {
     <div
       style={{
         position: "relative",
-        height: "100vh",
+        height: "100dvh",
         display: "flex",
         flexDirection: "column",
         background: t.pageBg,
@@ -378,12 +377,12 @@ export const Playground: React.FC = () => {
             alignItems: "center",
             justifyContent: "center",
             gap: mobile ? 2 : 4,
-            padding: mobile ? "0 16px 40px" : "0 24px 200px",
+            padding: compact ? "0 16px 40px" : "0 24px clamp(0px, 100dvh - 700px, 200px)",
             pointerEvents: "none",
           }}
         >
           <div style={{ pointerEvents: "auto" }}>
-            <GlassDemo lens={params} dark={dark} mobile={mobile} />
+            <GlassDemo lens={params} dark={dark} mobile={compact} />
           </div>
           <div style={{ pointerEvents: "auto" }}>
             <InstallChip t={t} mobile={mobile} />
@@ -392,7 +391,7 @@ export const Playground: React.FC = () => {
 
         {/* Desktop: two floating control windows. Mobile: a "Tune" button opens a
             bottom sheet with the same controls (the windows would overlap the hero). */}
-        {mobile ? (
+        {compact ? (
           <MobileControls
             params={params}
             setParams={setParams}
@@ -441,7 +440,7 @@ export const Playground: React.FC = () => {
               : "0 1px 10px rgba(255,255,255,0.8)",
           }}
         >
-          {VERSION} · MIT
+          v{packageInfo.version} · MIT
         </div>
       </div>
     </div>

@@ -1,5 +1,5 @@
-import React, { useRef, useState } from "react";
-import { Glass, type GlassOptics } from "@samasante/liquid-glass";
+import React, { useMemo, useRef } from "react";
+import { Glass, glassValue, type GlassOptics } from "@samasante/liquid-glass";
 
 /**
  * The generative-`<canvas>` WebGL demo tile for the Examples page. Safari refuses
@@ -84,17 +84,19 @@ export const GlassCanvasTile: React.FC<{ lens?: Partial<LensConfig> }> = ({
   lens,
 }) => {
   const ref = useRef<HTMLDivElement>(null);
-  const [p, setP] = useState({ x: 0.5, y: 0.5 });
+  const center = useMemo(() => ({ x: glassValue(0.5), y: glassValue(0.5) }), []);
   const onMove = (e: React.PointerEvent) => {
     const el = ref.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
-    setP({
-      x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
-      y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)),
-    });
+    if (!r.width || !r.height) return;
+    center.x.set(Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)));
+    center.y.set(Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)));
   };
-  const onLeave = () => setP({ x: 0.5, y: 0.5 });
+  const onLeave = () => {
+    center.x.set(0.5);
+    center.y.set(0.5);
+  };
 
   const { lensW, lensH, borderRadius, ...optical } = {
     ...CANVAS_LENS,
@@ -119,7 +121,7 @@ export const GlassCanvasTile: React.FC<{ lens?: Partial<LensConfig> }> = ({
         optics={optical}
         size={[lensW * 2, lensH * 2]}
         radius={borderRadius}
-        center={{ x: p.x, y: p.y }}
+        center={center}
         style={{ width: "100%", height: "100%" }}
       />
     </div>
