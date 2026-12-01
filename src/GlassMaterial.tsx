@@ -83,14 +83,14 @@ const useSupportsBackdropUrl = () => {
  */
 export const MATERIAL_OPTICS: Partial<GlassOptics> = {
   strength: 0.05,
-  depth: 0.5,
-  curvature: 0.3,
-  bend: 0.45,
-  bendWidth: 0.16,
-  dispersion: 0.32,
-  frost: 6,
-  saturate: 1.15,
-  sheen: 0.32,
+  depth: 0.37,
+  curvature: 0.28,
+  bend: 0.55,
+  bendWidth: 0.12,
+  dispersion: 0.22,
+  frost: 4,
+  saturate: 1.08,
+  sheen: 0.36,
   sheenWidth: 3,
   sheenFalloff: 1.5,
   glow: 0.1,
@@ -440,8 +440,8 @@ export const GlassMaterial: React.FC<GlassMaterialProps> = ({
   // Generate the displacement map + bump the filter id + (re)write the
   // backdrop-filter so the browser picks up the new map. Blink gets the url()
   // refraction; everyone else gets frost + saturate only.
-  useLayoutEffect(() => {
-    if (!sized) return;
+  useEffect(() => {
+    if (!sized || !supportsUrl) return;
     const mapSize = merged.mapSize;
     if (!generatorRef.current || generatorRef.current.size !== mapSize) {
       generatorRef.current?.gen.dispose();
@@ -450,30 +450,45 @@ export const GlassMaterial: React.FC<GlassMaterialProps> = ({
         size: mapSize,
       };
     }
-    const url = generatorRef.current.gen.generate({
-      lensHalfWidth: box.w / 2,
-      lensHalfHeight: box.h / 2,
-      borderRadius: box.r,
-      depth: merged.depth,
-      clipToShape: merged.clipToShape,
-      softEdge: merged.softEdge,
-      sheenAngle: merged.sheenAngle,
-      glow: merged.glow,
-      glowSpread: merged.glowSpread,
-      glowFalloff: merged.glowFalloff,
-      sheen: merged.sheen,
-      sheenWidth: merged.sheenWidth,
-      sheenFalloff: merged.sheenFalloff,
-      curvature: merged.curvature,
-      splay: merged.splay,
-      bend: merged.bend,
-      bendWidth: merged.bendWidth,
-    });
-    mapUrlRef.current = url;
-    feImageRef.current?.setAttribute("href", url);
-    applyBackdropFilter();
+    const generator = generatorRef.current.gen;
+    const job = new AbortController();
+    const timer = setTimeout(
+      async () => {
+        const url = await generator.generate(
+          {
+            lensHalfWidth: box.w / 2,
+            lensHalfHeight: box.h / 2,
+            borderRadius: box.r,
+            depth: merged.depth,
+            clipToShape: merged.clipToShape,
+            softEdge: merged.softEdge,
+            sheenAngle: merged.sheenAngle,
+            glow: merged.glow,
+            glowSpread: merged.glowSpread,
+            glowFalloff: merged.glowFalloff,
+            sheen: merged.sheen,
+            sheenWidth: merged.sheenWidth,
+            sheenFalloff: merged.sheenFalloff,
+            curvature: merged.curvature,
+            splay: merged.splay,
+            bend: merged.bend,
+            bendWidth: merged.bendWidth,
+          },
+          job.signal,
+        );
+        if (!url || job.signal.aborted) return;
+        mapUrlRef.current = url;
+        feImageRef.current?.setAttribute("href", url);
+        applyBackdropFilterRef.current();
+      },
+      mapUrlRef.current ? 48 : 0,
+    );
+    return () => {
+      clearTimeout(timer);
+      job.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sized, shapeKey]);
+  }, [sized, shapeKey, supportsUrl]);
 
   // Compose + apply the backdrop-filter string (and bump the filter id so the
   // browser re-rasterizes against the fresh map).
@@ -501,6 +516,8 @@ export const GlassMaterial: React.FC<GlassMaterialProps> = ({
     },
     [merged.frost, merged.saturate, supportsUrl, baseId],
   );
+  const applyBackdropFilterRef = useRef(applyBackdropFilter);
+  applyBackdropFilterRef.current = applyBackdropFilter;
 
   // Re-apply (which BUMPS the filter id) when anything that shapes the filter
   // changes without re-running the map regen: the frost/saturate/url-support
@@ -660,41 +677,43 @@ export const GlassMaterial: React.FC<GlassMaterialProps> = ({
         }}
       />
       {/* The displacement filter (Blink refraction). 0-size; defs only. */}
-      <svg
-        aria-hidden
-        data-lg-layer=""
-        width={0}
-        height={0}
-        style={{ position: "absolute", width: 0, height: 0 }}
-      >
-        <defs>
-          <filter
-            ref={filterRef}
-            id={`lg-mat-${baseId}-v0`}
-            filterUnits="userSpaceOnUse"
-            primitiveUnits="userSpaceOnUse"
-            colorInterpolationFilters="sRGB"
-            x={-margin}
-            y={-margin}
-            width={box.w + 2 * margin}
-            height={box.h + 2 * margin}
-          >
-            {sized && (
-              <MaterialFilterContents
-                dispScale={dispScale}
-                dispersion={merged.dispersion}
-                specular={merged.specular}
-                hasSpecular={hasSpecular}
-                mapMatrix={mapMatrix}
-                width={box.w}
-                height={box.h}
-                mapUrl={mapUrlRef.current || ""}
-                feImageRef={feImageRef}
-              />
-            )}
-          </filter>
-        </defs>
-      </svg>
+      {supportsUrl && (
+        <svg
+          aria-hidden
+          data-lg-layer=""
+          width={0}
+          height={0}
+          style={{ position: "absolute", width: 0, height: 0 }}
+        >
+          <defs>
+            <filter
+              ref={filterRef}
+              id={`lg-mat-${baseId}-v0`}
+              filterUnits="userSpaceOnUse"
+              primitiveUnits="userSpaceOnUse"
+              colorInterpolationFilters="sRGB"
+              x={-margin}
+              y={-margin}
+              width={box.w + 2 * margin}
+              height={box.h + 2 * margin}
+            >
+              {sized && (
+                <MaterialFilterContents
+                  dispScale={dispScale}
+                  dispersion={merged.dispersion}
+                  specular={merged.specular}
+                  hasSpecular={hasSpecular}
+                  mapMatrix={mapMatrix}
+                  width={box.w}
+                  height={box.h}
+                  mapUrl={mapUrlRef.current || ""}
+                  feImageRef={feImageRef}
+                />
+              )}
+            </filter>
+          </defs>
+        </svg>
+      )}
     </div>
   );
 };

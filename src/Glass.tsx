@@ -27,6 +27,7 @@ import {
 } from "./signal";
 import { GlassSurface, type GlassSurfaceLens } from "./GlassSurface";
 import { GlassMaterial } from "./GlassMaterial";
+import { rasterizeWallpaper } from "./staticRefraction";
 
 /**
  * Resolve WebKit (Safari) on mount. SSR-safe: returns `false` on the server and
@@ -373,6 +374,7 @@ export interface GlassDOMProps extends Omit<
   brightnessInFilter?: boolean;
   pixelUnits?: boolean;
   live?: boolean;
+  cacheWallpaper?: boolean;
   onLensMapChange?: (url: string | null) => void;
 }
 
@@ -478,6 +480,8 @@ export interface GlassProps extends Omit<
     shadowOpacity?: GlassValue;
     restShadowOpacity?: GlassValue;
     edgeBias?: GlassValue;
+    /** Cache a static, inline-styled wallpaper copy on Chromium. */
+    cacheWallpaper?: boolean;
   };
 }
 
@@ -504,6 +508,7 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
   brightnessInFilter = false,
   pixelUnits = false,
   live = false,
+  cacheWallpaper = false,
   onLensMapChange,
   className,
   style,
@@ -512,8 +517,6 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
   const isWebKit = useIsWebKit();
   const isWebKitRef = useRef(isWebKit);
   isWebKitRef.current = isWebKit;
-  const brightnessInFilterRef = useRef(brightnessInFilter);
-  brightnessInFilterRef.current = brightnessInFilter;
   const pixelUnitsRef = useRef(pixelUnits);
   pixelUnitsRef.current = pixelUnits;
   const liveRef = useRef(live);
@@ -534,6 +537,9 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const sourceRef = useRef<HTMLDivElement>(null);
   const refractionRef = useRef<HTMLDivElement>(null);
+  const [wallpaperMap, setWallpaperMap] = useState<string | null>(null);
+  const cacheWallpaperRef = useRef(cacheWallpaper);
+  cacheWallpaperRef.current = cacheWallpaper;
   const overlayClipRef = useRef<HTMLDivElement>(null);
   const brightnessRef = useRef<HTMLDivElement>(null);
   const tintRef = useRef<HTMLDivElement>(null);
@@ -613,6 +619,10 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
 
   const lastLeftRef = useRef(NaN);
   const lastTopRef = useRef(NaN);
+  const lastWidthRef = useRef(NaN);
+  const lastHeightRef = useRef(NaN);
+  const lastRadiusRef = useRef(NaN);
+  const lastBiasRef = useRef(NaN);
   const lastScaleRef = useRef(NaN);
   // Browser page-zoom factor (cmd-+). Safari does NOT rescale a userSpaceOnUse
   // filter's px coords under page zoom, so the bend drifts off the lens; we detect
@@ -624,10 +634,12 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
   const maskKeyRef = useRef("");
   const updateQueuedRef = useRef(false);
   const mapUrlRef = useRef<string | null>(null);
+  const mapShapeKeyRef = useRef("");
   const shapeUrlRef = useRef<string | null>(null);
   const generatorRef = useRef<{ gen: LensMapGenerator; size: number } | null>(
     null,
   );
+  const mapJobRef = useRef<AbortController | null>(null);
   const tintColorRef = useRef(tintColor);
   tintColorRef.current = tintColor;
   const onMapChangeRef = useRef(onLensMapChange);
@@ -792,17 +804,34 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
     // scales by the supersample also scales by zoom. 1 at 100% → byte-identical.
     const GZ = isWebKitRef.current ? G * zoomRef.current : G;
 
-    const posChanged =
-      left !== lastLeftRef.current || top !== lastTopRef.current;
+    const bias = edgeBiasRef.current;
+    const leftChanged = left !== lastLeftRef.current;
+    const topChanged = top !== lastTopRef.current;
+    const widthChanged = fullW !== lastWidthRef.current;
+    const heightChanged = fullH !== lastHeightRef.current;
+    const radiusChanged = radius !== lastRadiusRef.current;
+    const biasChanged = bias !== lastBiasRef.current;
     const scaleChanged = maxScale !== lastScaleRef.current;
     lastLeftRef.current = left;
     lastTopRef.current = top;
+    lastWidthRef.current = fullW;
+    lastHeightRef.current = fullH;
+    lastRadiusRef.current = radius;
+    lastBiasRef.current = bias;
     lastScaleRef.current = maxScale;
 
     // `live` forces the subregion write + filter-id bump every frame even when
     // the lens is still, so self-animating refracted content stays live.
-    if (posChanged || scaleChanged || liveRef.current) {
-      const bias = edgeBiasRef.current;
+    if (
+      leftChanged ||
+      topChanged ||
+      widthChanged ||
+      heightChanged ||
+      radiusChanged ||
+      biasChanged ||
+      scaleChanged ||
+      liveRef.current
+    ) {
       const px = pixelUnitsRef.current;
       // pixelUnits (userSpaceOnUse): the lens subregion sits at the lens's
       // absolute position in the filtered element's own coordinate space — the
@@ -840,10 +869,10 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
           : Math.max(0, fullH - 2 * bias) / h,
       );
       for (const el of lensElsRef.current) {
-        el.setAttribute("x", lx);
-        el.setAttribute("y", ly);
-        el.setAttribute("width", lw);
-        el.setAttribute("height", lh);
+        if (el.getAttribute("x") !== lx) el.setAttribute("x", lx);
+        if (el.getAttribute("y") !== ly) el.setAttribute("y", ly);
+        if (el.getAttribute("width") !== lw) el.setAttribute("width", lw);
+        if (el.getAttribute("height") !== lh) el.setAttribute("height", lh);
       }
       if (scaleChanged) {
         // In pixelUnits the displacement scale is in px: convert the obb-fraction
@@ -897,9 +926,42 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
             filterEl.setAttribute("width", String(w * GZ));
             filterEl.setAttribute("height", String(h * GZ));
           }
+        } else {
+          // A copy is clipped to the lens. Rasterize only the visible area and
+          // the source pixels its displacement and Gaussian blur can sample.
+          // Keep object-bounding-box units so the displacement and map still
+          // use the full source dimensions. WebKit needs its region at (0, 0).
+          const crop = refractionRef.current && !isWebKitRef.current;
+          const margin = Math.ceil(dispMax + 4 * lensParams.frost + 2);
+          const x = crop
+            ? Math.max(0, Math.min(w, Math.floor(left - margin)))
+            : 0;
+          const y = crop
+            ? Math.max(0, Math.min(h, Math.floor(top - margin)))
+            : 0;
+          const right = crop
+            ? Math.min(w, Math.ceil(left + fullW + margin))
+            : w;
+          const bottom = crop
+            ? Math.min(h, Math.ceil(top + fullH + margin))
+            : h;
+          for (const [attr, value] of [
+            ["x", x / w],
+            ["y", y / h],
+            ["width", Math.max(0, right - x) / w],
+            ["height", Math.max(0, bottom - y) / h],
+          ] as const) {
+            const text = String(value);
+            if (filterEl.getAttribute(attr) !== text)
+              filterEl.setAttribute(attr, text);
+          }
         }
-        versionRef.current += 1;
-        filterEl.id = `lg-${baseId}-v${versionRef.current}`;
+        // WebKit needs a new id to invalidate its cached filter output. Other
+        // engines pick up the primitive changes under the existing reference.
+        if (isWebKitRef.current || liveRef.current) {
+          versionRef.current += 1;
+          filterEl.id = `lg-${baseId}-v${versionRef.current}`;
+        }
         const url = mapUrlRef.current ? `url(#${filterEl.id})` : "";
         if (refractionRef.current) {
           if (refractionRef.current.style.filter !== url) {
@@ -967,7 +1029,10 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
     if (mapMatrixRef.current) {
       const mx = maxScale > 0 ? sx / maxScale : 0;
       const my = maxScale > 0 ? sy / maxScale : 0;
-      mapMatrixRef.current.setAttribute("values", matrixForAxisScale(mx, my));
+      const matrix = matrixForAxisScale(mx, my);
+      if (mapMatrixRef.current.getAttribute("values") !== matrix) {
+        mapMatrixRef.current.setAttribute("values", matrix);
+      }
     }
   }, [baseId]);
 
@@ -1011,20 +1076,14 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
     return () => window.removeEventListener("resize", onResize);
   }, [forceGeometry]);
 
-  const regenerate = useCallback(() => {
+  const regenerate = useCallback(async () => {
+    mapJobRef.current?.abort();
     const mapSize = mergedRef.current.mapSize;
-    if (!generatorRef.current || generatorRef.current.size !== mapSize) {
-      generatorRef.current?.gen.dispose();
-      generatorRef.current = {
-        gen: createLensMapGenerator(mapSize),
-        size: mapSize,
-      };
-    }
     const lensParams = mergedRef.current;
     const halfW = hasWRef.current ? halfWRef.current : sizeRef.current.w / 2;
     const halfH = hasHRef.current ? halfHRef.current : sizeRef.current.h / 2;
     const radius = hasRRef.current ? radiusRef.current : autoRadiusRef.current;
-    const url = generatorRef.current.gen.generate({
+    const shapeParams = {
       lensHalfWidth: halfW,
       lensHalfHeight: halfH,
       borderRadius: radius,
@@ -1042,19 +1101,34 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
       splay: lensParams.splay,
       bend: lensParams.bend,
       bendWidth: lensParams.bendWidth,
-    });
+    };
+    const key = JSON.stringify([mapSize, shapeParams]);
+    // Dragging often settles back to the same shape. Keep the existing map
+    // and skip rasterization, encoding, and the filter update in that case.
+    if (key === mapShapeKeyRef.current && mapUrlRef.current) return;
+    const job = new AbortController();
+    mapJobRef.current = job;
+    if (!generatorRef.current || generatorRef.current.size !== mapSize) {
+      generatorRef.current?.gen.dispose();
+      generatorRef.current = {
+        gen: createLensMapGenerator(mapSize),
+        size: mapSize,
+      };
+    }
+    const url = await generatorRef.current.gen.generate(
+      shapeParams,
+      job.signal,
+    );
+    if (!url || job.signal.aborted) return;
+    mapShapeKeyRef.current = key;
     mapUrlRef.current = url;
     feImageRef.current?.setAttribute("href", url);
-    if (
-      lensParams.frost > 0 ||
-      (brightnessInFilterRef.current && lensParams.brightness !== 0)
-    ) {
-      const shape = lensShapeMaskUri(2 * halfW, 2 * halfH, radius);
-      shapeUrlRef.current = shape.uri;
-      shapeImageRef.current?.setAttribute("href", shape.uri);
-    }
+    const shape = lensShapeMaskUri(2 * halfW, 2 * halfH, radius);
+    shapeUrlRef.current = shape.uri;
+    shapeImageRef.current?.setAttribute("href", shape.uri);
     onMapChangeRef.current?.(url);
     forceGeometry();
+    if (cacheWallpaperRef.current) setWallpaperMap(url);
   }, [forceGeometry]);
   const regenerateRef = useRef(regenerate);
   regenerateRef.current = regenerate;
@@ -1185,9 +1259,12 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
     merged.scaleX,
     merged.scaleY,
     merged.strength,
+    merged.dispersion,
+    merged.frost,
     merged.brightness,
     brightnessInFilter,
     pixelUnits,
+    filterResolution,
     isWebKit,
     refractionTarget != null,
     overlay != null,
@@ -1209,10 +1286,17 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
     if (sized) forceGeometry();
   }, [size.w, size.h, bleed, forceGeometry]);
 
-  // 3) Generate the displacement map (sync, reusable canvas).
-  useLayoutEffect(() => {
+  // Coalesce React-driven shape changes, keeping the previous map during a drag.
+  useEffect(() => {
     if (!sized) return;
-    regenerateRef.current();
+    const timer = setTimeout(
+      () => void regenerateRef.current(),
+      mapUrlRef.current ? 48 : 0,
+    );
+    return () => {
+      clearTimeout(timer);
+      mapJobRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sized, shapeKey]);
 
@@ -1229,14 +1313,23 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
   useEffect(() => {
     const subs: Array<() => void> = [];
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let queued = false;
+    let disposed = false;
     const onChange = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => regenerateRef.current(), 90);
+      if (queued) return;
+      queued = true;
+      queueMicrotask(() => {
+        queued = false;
+        if (disposed) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => void regenerateRef.current(), 90);
+      });
     };
     for (const value of [lensW, lensH, borderRadius, depth]) {
       if (isGlassMotionValue(value)) subs.push(value.on("change", onChange));
     }
     return () => {
+      disposed = true;
       subs.forEach((unsub) => unsub());
       clearTimeout(timer);
     };
@@ -1244,8 +1337,10 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
 
   useEffect(
     () => () => {
+      mapJobRef.current?.abort();
       generatorRef.current?.gen.dispose();
       generatorRef.current = null;
+      mapShapeKeyRef.current = "";
       onMapChangeRef.current?.(null);
     },
     [],
@@ -1265,6 +1360,107 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
   }, [live, sized, updateGeometry]);
+
+  const [wallpaperDpr, setWallpaperDpr] = useState<number | null>(null);
+  useEffect(() => {
+    if (
+      !cacheWallpaper ||
+      !/\b(?:(?:Headless)?Chrome|Chromium)\//.test(navigator.userAgent)
+    )
+      return;
+    const sync = () => setWallpaperDpr(window.devicePixelRatio || 1);
+    sync();
+    window.addEventListener("resize", sync);
+    return () => window.removeEventListener("resize", sync);
+  }, [cacheWallpaper]);
+
+  const wallpaperRequest = useMemo(
+    () =>
+      cacheWallpaper &&
+      wallpaperDpr &&
+      wallpaperMap &&
+      hasCopy &&
+      sized &&
+      !live &&
+      !pixelUnits &&
+      filterResolution === 1 &&
+      x === 0.5 &&
+      y === 0.5 &&
+      lensW === size.w / 2 &&
+      lensH === size.h / 2 &&
+      typeof borderRadius === "number" &&
+      !isGlassMotionValue(depth) &&
+      !isGlassMotionValue(scale) &&
+      !isGlassMotionValue(edgeBias)
+        ? { width: size.w, height: size.h, dpr: wallpaperDpr }
+        : null,
+    [
+      cacheWallpaper,
+      wallpaperDpr,
+      wallpaperMap,
+      hasCopy,
+      sized,
+      live,
+      pixelUnits,
+      filterResolution,
+      x,
+      y,
+      lensW,
+      lensH,
+      size.w,
+      size.h,
+      borderRadius,
+      depth,
+      scale,
+      edgeBias,
+      refractionTarget,
+      merged,
+      bleedFill,
+      brightnessInFilter,
+    ],
+  );
+  const [cachedWallpaper, setCachedWallpaper] = useState<{
+    request: NonNullable<typeof wallpaperRequest>;
+    url: string;
+    clipPath: string;
+  } | null>(null);
+  useEffect(() => {
+    const source = refractionRef.current;
+    const filter = filterRef.current;
+    if (!wallpaperRequest || !source || !filter || !source.style.filter) return;
+    const { width, height, dpr } = wallpaperRequest;
+    const job = new AbortController();
+    let url: string | undefined;
+    const clipPath = source.style.clipPath;
+    void (async () => {
+      try {
+        const image = await rasterizeWallpaper(
+          source,
+          filter,
+          width,
+          height,
+          dpr,
+          job.signal,
+        );
+        if (!image || job.signal.aborted) return;
+        url = URL.createObjectURL(image);
+        const decoded = new Image();
+        decoded.src = url;
+        await decoded.decode();
+        if (!job.signal.aborted) {
+          setCachedWallpaper({ request: wallpaperRequest, url, clipPath });
+        }
+      } catch {
+        // Keep the live SVG copy if this wallpaper cannot be rasterized.
+      }
+    })();
+    return () => {
+      job.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [wallpaperRequest]);
+  const wallpaperImage =
+    cachedWallpaper?.request === wallpaperRequest ? cachedWallpaper : null;
 
   // feGaussianBlur stdDeviation: px (× G) under pixelUnits/userSpaceOnUse;
   // obb fraction of the element otherwise.
@@ -1508,11 +1704,27 @@ export const GlassDOM: React.FC<GlassDOMProps> = ({
               pointerEvents: "none",
               willChange: "filter, clip-path",
               background: bleedFill,
+              display: wallpaperImage ? "none" : undefined,
             }}
           >
             {refractionTarget}
           </div>
         ))}
+      {wallpaperImage && (
+        <img
+          alt=""
+          aria-hidden
+          src={wallpaperImage.url}
+          style={{
+            position: "absolute",
+            inset: 0,
+            width: "100%",
+            height: "100%",
+            pointerEvents: "none",
+            clipPath: wallpaperImage.clipPath,
+          }}
+        />
+      )}
       {overlay != null && (
         <div
           ref={overlayClipRef}
@@ -1731,6 +1943,7 @@ export const Glass: React.FC<GlassProps> = (props) => {
     pixelUnits,
     live,
     onLensMapChange,
+    cacheWallpaper,
     ...htmlRest
   } = rest;
   // Material is for a STATIC, CSS-sized wrap. Any explicit refraction source, any
@@ -1764,6 +1977,7 @@ export const Glass: React.FC<GlassProps> = (props) => {
     !live &&
     depth == null &&
     scale == null &&
+    !cacheWallpaper &&
     onLensMapChange == null &&
     cx == null &&
     cy == null &&
