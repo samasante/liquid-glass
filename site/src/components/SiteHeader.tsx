@@ -85,6 +85,7 @@ export const SiteHeader: React.FC<{
   });
   return (
     <header
+      className="site-header"
       style={{
         position: "sticky",
         top: 0,
@@ -127,6 +128,7 @@ export const SiteHeader: React.FC<{
           <a
             key={n.id}
             href={n.href}
+            aria-current={active === n.id ? "page" : undefined}
             onClick={(e) => go(e, n.id)}
             style={navLink(active === n.id)}
           >
