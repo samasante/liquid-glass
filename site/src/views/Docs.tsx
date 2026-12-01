@@ -232,6 +232,7 @@ const LiveHero: React.FC<{ t: Theme }> = ({ t }) => {
   const x = useMemo(() => glassValue(0.4), []);
   const y = useMemo(() => glassValue(0.5), []);
   const target = useRef<{ x: number; y: number } | null>(null);
+  const requestDraw = useRef(() => {});
 
   // De-oval the in-place bend on this non-square box: objectBoundingBox displaces
   // PER-AXIS, so a wide box bends oval and the disc/veil drift off the refraction.
@@ -268,26 +269,43 @@ const LiveHero: React.FC<{ t: Theme }> = ({ t }) => {
 
   useEffect(() => {
     let raf = 0;
-    const start = typeof performance !== "undefined" ? performance.now() : 0;
-    const tick = (now: number) => {
-      raf = requestAnimationFrame(tick);
-      let tx: number, ty: number;
-      if (target.current) {
-        tx = target.current.x;
-        ty = target.current.y;
-      } else {
-        const a = ((now - start) / 1000) * 0.5;
-        tx = 0.5 + 0.26 * Math.cos(a);
-        ty = 0.5 + 0.14 * Math.sin(a);
-      }
-      const cx = x.get(),
-        cy = y.get();
-      const e = target.current ? 0.28 : 0.12;
-      x.set(cx + (tx - cx) * e);
-      y.set(cy + (ty - cy) * e);
+    const start = performance.now();
+    const motion = matchMedia("(prefers-reduced-motion: reduce)");
+    let visible = false;
+    const schedule = () => {
+      if (!raf && visible && !document.hidden) raf = requestAnimationFrame(tick);
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const tick = (now: number) => {
+      raf = 0;
+      if (target.current) {
+        x.set(target.current.x);
+        y.set(target.current.y);
+      } else if (!motion.matches) {
+        const a = ((now - start) / 1000) * 0.5;
+        x.set(x.get() + (0.5 + 0.26 * Math.cos(a) - x.get()) * 0.12);
+        y.set(y.get() + (0.5 + 0.14 * Math.sin(a) - y.get()) * 0.12);
+        schedule();
+      }
+    };
+    const sync = () => {
+      cancelAnimationFrame(raf);
+      raf = 0;
+      schedule();
+    };
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      sync();
+    });
+    observer.observe(boxRef.current!);
+    requestDraw.current = schedule;
+    motion.addEventListener("change", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      observer.disconnect();
+      motion.removeEventListener("change", sync);
+      document.removeEventListener("visibilitychange", sync);
+      cancelAnimationFrame(raf);
+    };
   }, [x, y]);
 
   const onMove = (e: React.PointerEvent) => {
@@ -297,6 +315,7 @@ const LiveHero: React.FC<{ t: Theme }> = ({ t }) => {
         x: (e.clientX - r.left) / r.width,
         y: (e.clientY - r.top) / r.height,
       };
+    requestDraw.current();
   };
 
   // A rich abstract wallpaper as the hero backdrop (not a flat CSS gradient): the
@@ -332,7 +351,10 @@ const LiveHero: React.FC<{ t: Theme }> = ({ t }) => {
     <div
       ref={boxRef}
       onPointerMove={onMove}
-      onPointerLeave={() => (target.current = null)}
+      onPointerLeave={() => {
+        target.current = null;
+        requestDraw.current();
+      }}
       style={{
         position: "relative",
         marginTop: 28,
