@@ -119,14 +119,14 @@ export const DEFAULT_LENS_PARAMS: GlassLensParams = {
   clipToShape: true,
   softEdge: true,
   strength: 0.06,
-  depth: 0.65,
-  curvature: 0.6,
+  depth: 0.38,
+  curvature: 0.34,
   splay: 0,
-  dispersion: 0.5,
-  bend: 0,
-  bendWidth: 0.16,
+  dispersion: 0.24,
+  bend: 0.55,
+  bendWidth: 0.12,
   frost: 0.5,
-  brightness: 0.1,
+  brightness: 0.025,
   specular: 1,
   sheenAngle: 45,
   sheenDark: false,
@@ -205,6 +205,7 @@ export const matrixForAxisScale = (x: number, y: number) =>
   `${x} 0 0 0 ${0.5 * (1 - x)}  0 ${y} 0 0 ${0.5 * (1 - y)}  0 0 1 0 0  0 0 0 1 0`;
 
 const maskCache = new Map<string, string>();
+const MAX_MASKS = 128;
 
 /** Rounded-rect SVG data URI used as a CSS mask for the lens-shaped layers.
  *  The rect is inset half a device pixel so its stroke-free edge lands on the
@@ -218,7 +219,11 @@ export const roundedRectMaskUri = (w: number, h: number, radius: number) => {
   );
   const key = `rr·${boxW}·${boxH}·${rad}`;
   const cached = maskCache.get(key);
-  if (cached) return { uri: cached, key };
+  if (cached) {
+    maskCache.delete(key);
+    maskCache.set(key, cached);
+    return { uri: cached, key };
+  }
   const inset = 0.5;
   const fillW = Math.max(0, boxW - 2 * inset);
   const fillH = Math.max(0, boxH - 2 * inset);
@@ -227,6 +232,10 @@ export const roundedRectMaskUri = (w: number, h: number, radius: number) => {
     `<svg xmlns='http://www.w3.org/2000/svg' preserveAspectRatio='none' viewBox='0 0 ${boxW} ${boxH}'>` +
     `<rect fill='black' rx='${corner}' ry='${corner}' x='${inset}' y='${inset}' width='${fillW}' height='${fillH}'/></svg>`;
   const uri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  if (maskCache.size >= MAX_MASKS) {
+    const oldest = maskCache.keys().next().value;
+    if (oldest !== undefined) maskCache.delete(oldest);
+  }
   maskCache.set(key, uri);
   return { uri, key };
 };
@@ -271,9 +280,18 @@ export interface LensMapShape {
 }
 
 export interface LensMapGenerator {
-  generate(shape: LensMapShape): string;
+  generate(shape: LensMapShape, signal: AbortSignal): Promise<string | null>;
+  rasterize(
+    shape: LensMapShape,
+    signal: AbortSignal,
+  ): Promise<ImageData | null>;
   dispose(): void;
 }
+
+// Yield between chunks so large maps leave time for input and paint, including
+// on browsers that cannot run an OffscreenCanvas worker.
+const yieldToBrowser = () =>
+  new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 // 8-bit signed-around-0.5 channel encode (displacement) and the specular lift
 // (0 → 128, 1 → 255). `| 0` truncates after the +0.5 round bias.
@@ -281,10 +299,8 @@ const encodeAxis = (signed: number) => ((0.5 + signed) * 255 + 0.5) | 0;
 const encodeSpec = (spec: number) => (127 * spec + 128 + 0.5) | 0;
 
 /**
- * Synchronous, quadrant-mirrored map generator (the fast path for animated
- * lenses). Reuses one canvas/ImageData and a per-column dome LUT so it can run
- * every animation frame; returns a PNG data URL. Only the top-left quadrant is
- * computed; the other three are written by reflecting the displacement signs.
+ * Quadrant-mirrored map generator. Cancel the previous job before reusing a
+ * generator. SVG callers encode asynchronously, and WebGL consumes the pixels.
  */
 export const createLensMapGenerator = (size: number): LensMapGenerator => {
   let canvas: HTMLCanvasElement | null = null;
@@ -298,15 +314,10 @@ export const createLensMapGenerator = (size: number): LensMapGenerator => {
   let lutDirty = true;
   let dome: DomeConstants | null = null;
 
-  return {
-    generate(shape) {
-      if (!canvas) {
-        canvas = document.createElement("canvas");
-        canvas.width = size;
-        canvas.height = size;
-        ctx = canvas.getContext("2d");
-        image = ctx!.createImageData(size, size);
-      }
+  const generator: LensMapGenerator = {
+    async rasterize(shape, signal) {
+      if (signal.aborted) return null;
+      image ??= new ImageData(size, size);
       const {
         lensHalfWidth: halfW,
         lensHalfHeight: halfH,
@@ -405,10 +416,17 @@ export const createLensMapGenerator = (size: number): LensMapGenerator => {
       const splayInv = splayHalf > 0 ? 1 / splayHalf : 0;
       const sheenNorm = Math.SQRT1_2; // 1/√2: normalizes the diagonal projection
 
+      let sliceStart = performance.now();
       for (let row = 0; row < half; row += 1) {
+        if (row % 4 === 0 && performance.now() - sliceStart >= 3) {
+          await yieldToBrowser();
+          if (signal.aborted) return null;
+          sliceStart = performance.now();
+        }
         const mirrorRow = size - 1 - row;
         const py = -((row + 0.5) * stepY - halfH);
         const edgeY = py - halfH + radius;
+        const cornerY = Math.max(0, edgeY);
         const innerEdgeY = softEdge ? py - innerHalfH + innerRadius : 0;
         const dirYBase =
           hasDome && lut
@@ -424,8 +442,10 @@ export const createLensMapGenerator = (size: number): LensMapGenerator => {
           const mirrorCol = size - 1 - col;
           const px = -((col + 0.5) * stepX - halfW);
           const edgeX = px - halfW + radius;
+          const cornerX = Math.max(0, edgeX);
+          const corner = cornerDistance(cornerX, cornerY);
           const sdf =
-            cornerDistance(edgeX > 0 ? edgeX : 0, edgeY > 0 ? edgeY : 0) +
+            corner +
             (edgeX > edgeY ? (edgeX > 0 ? 0 : edgeX) : edgeY > 0 ? 0 : edgeY) -
             radius;
 
@@ -490,16 +510,19 @@ export const createLensMapGenerator = (size: number): LensMapGenerator => {
             // of the band INSIDE the contour (6.75 = 27/4 normalises s²(1−s) to
             // peak 1 at s=2/3). It hits 0 at the very rim, so the extra bend lives
             // just inside the edge and never pushes hard AT the contour — the
-            // background wraps inside the lip, not on the clip line. Pushes inward
-            // along the SAME dome direction, gated by the soft-edge feather.
+            // background wraps inside the lip, along its local surface normal.
+            // The straight sides of a long pill need to bend perpendicular to
+            // the edge even far away from its center.
             const s = sdf < 0 ? Math.max(0, 1 + sdf * erInv) : 0;
             if (s > 0) {
-              const len = Math.sqrt(dirX * dirX + dirY * dirY);
-              if (len > 1e-4) {
-                const m = 6.75 * s * s * (1 - s);
-                const a = (0.5 * bend * m * edgeOpacity) / len;
-                dx += dirX * a;
-                dy += dirY * a;
+              const a = 0.5 * bend * 6.75 * s * s * (1 - s) * edgeOpacity;
+              if (corner > 0) {
+                dx += (cornerX / corner) * a;
+                dy += (cornerY / corner) * a;
+              } else if (edgeX > edgeY) {
+                dx += a;
+              } else {
+                dy += a;
               }
             }
           }
@@ -575,8 +598,30 @@ export const createLensMapGenerator = (size: number): LensMapGenerator => {
           data[i11 + 3] = 255;
         }
       }
-      ctx!.putImageData(image!, 0, 0);
-      return canvas.toDataURL();
+      return image;
+    },
+    async generate(shape, signal) {
+      const pixels = await generator.rasterize(shape, signal);
+      if (!pixels || signal.aborted) return null;
+      if (!canvas) {
+        canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        ctx = canvas.getContext("2d");
+      }
+      if (!ctx) return null;
+      ctx.putImageData(pixels, 0, 0);
+      const blob = await new Promise<Blob | null>((resolve) => {
+        canvas!.toBlob(resolve, "image/png");
+      });
+      if (!blob || signal.aborted) return null;
+      return new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () =>
+          resolve(signal.aborted ? null : String(reader.result));
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
     },
     dispose() {
       if (canvas) {
@@ -595,4 +640,5 @@ export const createLensMapGenerator = (size: number): LensMapGenerator => {
       lutDirty = true;
     },
   };
+  return generator;
 };
