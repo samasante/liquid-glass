@@ -1,4 +1,10 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Glass,
   type GlassOptics,
@@ -88,7 +94,11 @@ const useSize = () => {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const measure = () => setSize({ w: el.clientWidth, h: el.clientHeight });
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
@@ -173,7 +183,7 @@ const PlayPauseIcon: React.FC<{ playing: boolean; size: number }> = ({
 );
 
 /** Timeline: a thin rounded track with an opaque-white progress fill (no handle).
- *  The fill width is driven imperatively (rAF) so it doesn't re-render each frame;
+ *  The fill is clipped imperatively so playback doesn't lay out the bar again;
  *  the taller wrapper is the seek target. */
 const ScrubBar: React.FC<{
   fillRef: React.RefObject<HTMLDivElement | null>;
@@ -212,7 +222,12 @@ const ScrubBar: React.FC<{
     >
       <div
         ref={fillRef}
-        style={{ width: "0%", height: "100%", borderRadius: 2, background: "#fff" }}
+        style={{
+          position: "absolute",
+          inset: 0,
+          clipPath: "inset(0 100% 0 0 round 2px)",
+          background: "#fff",
+        }}
       />
     </div>
   </div>
@@ -227,24 +242,76 @@ export const GlassVideoControls: React.FC<{
   trackLens?: Partial<GlassOptics>;
 }> = ({ src, lens, trackLens }) => {
   const [playing, setPlaying] = useState(true);
+  const [visible, setVisible] = useState(
+    typeof IntersectionObserver === "undefined",
+  );
   const [ref, { w, h }] = useSize();
   const videoRef = useRef<HTMLVideoElement>(null);
   const fillRef = useRef<HTMLDivElement>(null);
 
-  // Drive the timeline fill from the real playback position (imperative — no
-  // per-frame re-render), and seek on pointer-down anywhere on the bar.
   useEffect(() => {
-    let raf = 0;
-    const tick = () => {
-      const v = videoRef.current,
-        fill = fillRef.current;
-      if (v && fill && v.duration > 0)
-        fill.style.width = `${(v.currentTime / v.duration) * 100}%`;
-      raf = requestAnimationFrame(tick);
+    if (!ref.current || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) =>
+      setVisible(entry.isIntersecting),
+    );
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [ref]);
+
+  // Update smoothly while playing, and handle paused seeks via media events.
+  useEffect(() => {
+    const video = videoRef.current;
+    const fill = fillRef.current;
+    if (!video || !fill) return;
+    let raf: number | null = null;
+    let lastProgress = -1;
+    const sync = () => {
+      const progress =
+        video.duration > 0
+          ? Math.min(1, Math.max(0, video.currentTime / video.duration))
+          : 0;
+      if (progress === lastProgress) return;
+      lastProgress = progress;
+      fill.style.clipPath = `inset(0 ${100 * (1 - progress)}% 0 0 round 2px)`;
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, []);
+    const active = () =>
+      playing && visible && !document.hidden && !video.paused && !video.ended;
+    const schedule = () => {
+      if (active() && raf === null) raf = requestAnimationFrame(tick);
+    };
+    const tick = () => {
+      raf = null;
+      sync();
+      schedule();
+    };
+    const stop = () => {
+      if (raf === null) return;
+      cancelAnimationFrame(raf);
+      raf = null;
+    };
+    const update = () => {
+      sync();
+      if (active()) schedule();
+      else stop();
+    };
+    const events = [
+      "playing",
+      "pause",
+      "ended",
+      "seeking",
+      "seeked",
+      "durationchange",
+      "emptied",
+    ];
+    events.forEach((event) => video.addEventListener(event, update));
+    document.addEventListener("visibilitychange", update);
+    update();
+    return () => {
+      stop();
+      events.forEach((event) => video.removeEventListener(event, update));
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [playing, visible]);
   const seek = (e: React.PointerEvent) => {
     const v = videoRef.current;
     if (!v || !(v.duration > 0)) return;
@@ -258,28 +325,35 @@ export const GlassVideoControls: React.FC<{
       v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + d));
   };
 
-  // One shared look (`optics`) + one lens per control (FULL-px geometry, centre as
-  // a 0..1 fraction). The crisp controls sit on top as `children`. The play disc is
-  // lens 0 (it owns the shared displacement map, so keep a round lens first). The
-  // scrub track is a wide thin lens sized from the measured box, added once measured.
-  const lenses: GlassSurfaceLens[] = [
-    { x: 0.5, y: 0.5, w: PLAY_DIA, h: PLAY_DIA, radius: PLAY_DIA / 2 },
-    { x: SKIP_BACK_X, y: 0.5, w: SKIP_DIA, h: SKIP_DIA, radius: SKIP_DIA / 2 },
-    { x: SKIP_FWD_X, y: 0.5, w: SKIP_DIA, h: SKIP_DIA, radius: SKIP_DIA / 2 },
-  ];
-  if (w > 0 && h > 0) {
-    lenses.push({
-      x: 0.5,
-      y: 1 - SCRUB_BOTTOM - SCRUB_H / 2 / h,
-      w: w * (1 - 2 * SCRUB_INSET),
-      h: SCRUB_H,
-      radius: SCRUB_RADIUS,
-      // Per-lens optics: the displacement-map shape is shared from lens 0, but
-      // these runtime knobs apply per lens. A thin bar wants a gentler, flatter
-      // bend than the round buttons (see SCRUB_OPTICS above).
-      optics: { ...SCRUB_OPTICS, ...trackLens },
-    });
-  }
+  // Full-pixel geometry with normalized centers. The scrub track is added once
+  // the player has been measured, with its own optics for the thin shape.
+  const optics = useMemo(() => ({ ...PLAYER_OPTICS, ...lens }), [lens]);
+  const lenses = useMemo<GlassSurfaceLens[]>(
+    () => [
+      { x: 0.5, y: 0.5, w: PLAY_DIA, h: PLAY_DIA, radius: PLAY_DIA / 2 },
+      {
+        x: SKIP_BACK_X,
+        y: 0.5,
+        w: SKIP_DIA,
+        h: SKIP_DIA,
+        radius: SKIP_DIA / 2,
+      },
+      { x: SKIP_FWD_X, y: 0.5, w: SKIP_DIA, h: SKIP_DIA, radius: SKIP_DIA / 2 },
+      ...(w > 0 && h > 0
+        ? [
+            {
+              x: 0.5,
+              y: 1 - SCRUB_BOTTOM - SCRUB_H / 2 / h,
+              w: w * (1 - 2 * SCRUB_INSET),
+              h: SCRUB_H,
+              radius: SCRUB_RADIUS,
+              optics: { ...SCRUB_OPTICS, ...trackLens },
+            },
+          ]
+        : []),
+    ],
+    [w, h, trackLens],
+  );
 
   return (
     <div
@@ -293,18 +367,30 @@ export const GlassVideoControls: React.FC<{
     >
       <Glass
         src={src}
-        optics={{ ...PLAYER_OPTICS, ...lens }}
+        optics={optics}
         lenses={lenses}
         videoRef={videoRef}
-        paused={!playing}
+        autoPlay={false}
+        paused={!playing || !visible}
         maxDpr={2}
-        style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
+        style={{
+          position: "absolute",
+          inset: 0,
+          width: "100%",
+          height: "100%",
+        }}
       >
         <button
           type="button"
           aria-label="Rewind 10 seconds"
           onClick={() => skipBy(-10)}
-          style={{ ...ctrlStyle, left: `${SKIP_BACK_X * 100}%`, top: "50%", width: SKIP_DIA, height: SKIP_DIA }}
+          style={{
+            ...ctrlStyle,
+            left: `${SKIP_BACK_X * 100}%`,
+            top: "50%",
+            width: SKIP_DIA,
+            height: SKIP_DIA,
+          }}
         >
           <SkipIcon dir={-1} size={SKIP_DIA * 0.62} />
         </button>
@@ -312,7 +398,13 @@ export const GlassVideoControls: React.FC<{
           type="button"
           aria-label={playing ? "Pause" : "Play"}
           onClick={() => setPlaying((p) => !p)}
-          style={{ ...ctrlStyle, left: "50%", top: "50%", width: PLAY_DIA, height: PLAY_DIA }}
+          style={{
+            ...ctrlStyle,
+            left: "50%",
+            top: "50%",
+            width: PLAY_DIA,
+            height: PLAY_DIA,
+          }}
         >
           <PlayPauseIcon playing={playing} size={PLAY_DIA * 0.92} />
         </button>
@@ -320,7 +412,13 @@ export const GlassVideoControls: React.FC<{
           type="button"
           aria-label="Forward 10 seconds"
           onClick={() => skipBy(10)}
-          style={{ ...ctrlStyle, left: `${SKIP_FWD_X * 100}%`, top: "50%", width: SKIP_DIA, height: SKIP_DIA }}
+          style={{
+            ...ctrlStyle,
+            left: `${SKIP_FWD_X * 100}%`,
+            top: "50%",
+            width: SKIP_DIA,
+            height: SKIP_DIA,
+          }}
         >
           <SkipIcon dir={1} size={SKIP_DIA * 0.62} />
         </button>
